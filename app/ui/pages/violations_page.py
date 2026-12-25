@@ -27,6 +27,7 @@ from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QImage, Q
 from PyQt6.QtWidgets import (QWidget, QFrame, QHBoxLayout, QVBoxLayout, QScrollArea, QLabel,
                              QFileDialog, QPushButton, QMenu, QDialog, QDateEdit, QGridLayout)
 
+from app.application.services import similar_search
 from app.application.services.review_dataset import ReviewDataset
 from app.domain.violation_types import AFTER_HOURS, HELMET_STATS_SQL, badge, is_after_hours, short_label
 from app.ui import fz
@@ -443,6 +444,7 @@ class _Detail(QFrame):
     confirm = pyqtSignal(object)
     reject = pyqtSignal(object)
     set_review = pyqtSignal(object)
+    find_similar = pyqtSignal(object)
 
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
@@ -480,6 +482,9 @@ class _Detail(QFrame):
         self.b_no.clicked.connect(lambda: self._v is not None and self.reject.emit(self._v))
         self.b_more = fz.Button("", "subtle", icon="more", icon_size=16, h=32, pad=8, radius=7, width=32, parent=self)
         self.b_more.clicked.connect(self._more_menu)
+        self.b_sim = fz.Button("O‘xshashlarini top", "ghost", h=32, px=13, pad=10, radius=7, width=310, parent=self)
+        self.b_sim.setToolTip("Shu kundagi hodisalardan ko‘rinishi o‘xshash odamlarni qidiradi")
+        self.b_sim.clicked.connect(lambda: self._v is not None and self.find_similar.emit(self._v))
         self._empty = fz.label("Hodisa tanlang", 13, 400, fz.MUTED, parent=self)
         _ImgLoader.get().loaded.connect(self._on_img)
         self.show_empty()
@@ -531,10 +536,18 @@ class _Detail(QFrame):
         self.b_no.move(17 + bw + 8, by)
         self.b_more.move(17 + 2 * bw + 16, by)
         self._empty.move(17, 48)
+        self.b_sim.setFixedWidth(inner)
+        self.b_sim.move(17, by - 40)
+        # Past oynada ma'lumot qatorlari ustiga chiqmasin — u holda ⋮ menyusida qoladi
+        self.b_sim.setVisible(self._v is not None and self._can_search() and by - 40 >= self.vals[-1].y() + 24)
+
+    def _can_search(self) -> bool:
+        return (self._v is not None and isinstance(self._v.get("id"), int) and bool(self._v.get("crop_path"))
+                and similar_search.available())
 
     def _widgets(self):
         return [self.st_dot, self.st_lbl, self.ev, self.b_exp, self.b_dl, self.div, self.sync_dot,
-                self.b_ok, self.b_no, self.b_more] + self.keys + self.vals + self.thumbs
+                self.b_ok, self.b_no, self.b_more, self.b_sim] + self.keys + self.vals + self.thumbs
 
     def show_empty(self):
         self._v = None
@@ -693,6 +706,7 @@ class _Detail(QFrame):
         a_rev = m.addAction("Ko‘rib chiqilmoqda deb belgilash")
         a_new = m.addAction("Yangi deb belgilash")
         m.addSeparator()
+        a_sim = m.addAction("O‘xshashlarini top") if self._can_search() else None
         a_dir = m.addAction("Papkada ko‘rsatish")
         act = m.exec(self.b_more.mapToGlobal(self.b_more.rect().topLeft()))
         m.deleteLater()            # har bosishda yangi menyu — eskisi xotirada qolmasin
@@ -702,6 +716,8 @@ class _Detail(QFrame):
         elif act is a_new:
             self._v["_set"] = "new"
             self.set_review.emit(self._v)
+        elif act is not None and act is a_sim:
+            self.find_similar.emit(self._v)
         elif act is a_dir:
             p = self._current_path()
             if p and p != "__pm__":
@@ -1041,6 +1057,7 @@ class ViolationsPage(QWidget):
         self.detail.confirm.connect(lambda v: self._set_status(v, "confirmed"))
         self.detail.reject.connect(lambda v: self._set_status(v, "rejected"))
         self.detail.set_review.connect(lambda v: self._set_status(v, v.pop("_set", "review")))
+        self.detail.find_similar.connect(self._find_similar)
         body.addWidget(self.detail, 380)
         root.addLayout(body, 1)
         self._deps = []
@@ -1405,6 +1422,11 @@ class ViolationsPage(QWidget):
                 self._collect_failed.emit("Holat saqlandi, lekin rasm topilmadi — o‘qitish papkasiga qo‘shilmadi")
         except OSError as exc:
             self._collect_failed.emit(f"Holat saqlandi, lekin o‘qitish papkasi yangilanmadi: {exc}")
+
+    def _find_similar(self, v: dict):
+        from app.ui.widgets.similar_dialog import SimilarDialog
+        use_gpu = bool(self.cfg.get("use_gpu", True)) if self.cfg else True
+        SimilarDialog(v, similar_search.shared(use_gpu), self.db, self).exec()
 
     # ── tez ko'rib chiqish ──
     def _start_review(self):

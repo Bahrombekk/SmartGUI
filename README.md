@@ -165,7 +165,7 @@ SmartGUI/
 │   │   ├── pages/               # main_window, dashboard/, cameras, violations, analytics, users, settings
 │   │   ├── widgets/             # camera_panel, video_label, violation_card, stat_card, bar_chart, polygon_editor
 │   │   └── styles/              # QSS + tema tokenlari
-│   └── models/                  # helmet_v5.pt, helmet_v4.pt, helmet_v3.pt, helmet_yolo26s/n.pt, yunet.onnx, sface.onnx (git'ga kirmaydi)
+│   └── models/                  # helmet_v5.pt, helmet_v4.pt, helmet_v3.pt, helmet_yolo26s/n.pt, yunet.onnx, sface.onnx, person_search.pt (git'ga kirmaydi)
 ├── docs/                        # Batafsil hujjatlar (o'zbekcha)
 ├── images/                      # SVG ikonalar, logo
 ├── violations/                  # Buzilish rasmlari (runtime)
@@ -373,6 +373,17 @@ holatiga o'tadi va qayta yuborilmaydi.
 - `AccessPolicy` — `access_mode: "employees"` bo'lganda ruxsatsiz xodim
   `unauthorized_area`, tanilmagan odam `unknown_person` buzilishi sifatida
   qayd etiladi.
+
+---
+
+## O'xshash odamlarni qidirish
+
+Hodisalar sahifasida hodisani tanlab, **O'xshashlarini top** bosiladi: shu kundagi hodisalar kiyim va gavda
+bo'yicha solishtirilib, eng o'xshash 24 tasi chiqadi. Natija — taxmin: bir xil kiyingan boshqa odam ham chiqadi.
+
+- Model: `app/models/person_search.pt` (174 MB, SOLIDER-REID Swin-Base, MSMT17). Fayl bo'lmasa tugma ko'rinmaydi.
+- Faqat bosilganda yuklanadi, 10 daqiqa ishlatilmasa xotiradan bo'shatiladi.
+- Kod MIT, lekin MSMT17 rasmlari tadqiqot uchun berilgan — dasturni sotishdan oldin litsenziyani aniqlashtiring.
 
 ---
 
