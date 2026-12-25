@@ -163,7 +163,7 @@ class _Preview(QFrame):
         super().__init__(parent)
         self.setObjectName("fzPrev")
         self.setStyleSheet(f"QFrame#fzPrev {{ background:{fz.CARD_DEEP}; border:1px solid {fz.BORDER}; border-radius:12px; }}")
-        self.feed = FeedView(radius=11, bg=fz.CARD_DEEP, parent=self)
+        self.feed = FeedView(radius=11, bg=fz.CARD_DEEP, cover=False, parent=self)
         self._pts: list = []
         self.zone_layer = _ZonePaint(self)
         self.feed.frame_size_changed.connect(self._place)

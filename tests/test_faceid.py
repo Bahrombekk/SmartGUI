@@ -71,6 +71,20 @@ class FaceIdTests(unittest.TestCase):
         svc._cache_loaded = False
         self.assertIsNone(svc.match_person_crop(cv2.imread(self.photo)))
 
+    def test_stale_face_print_is_ignored_when_photo_is_gone(self):
+        svc = FaceIdService(self.db, _Cfg(self.users))
+        svc.enroll_from_settings_users()
+        img = cv2.imread(self.photo)
+        self.assertTrue(svc.match_person_crop(img).matched)
+        moved = self.photo + ".bak"
+        os.replace(self.photo, moved)                       # rasm fayli yo'qoldi — restartsiz ham tanilmaydi
+        svc._last_sync = float("-inf")
+        self.assertIsNone(svc.match_person_crop(img))
+        self.assertIsNone(FaceIdService(self.db, _Cfg(self.users)).match_person_crop(img))
+        os.replace(moved, self.photo)                       # qaytdi — yana taniladi
+        svc._last_sync = float("-inf")
+        self.assertTrue(svc.match_person_crop(img).matched)
+
     def test_employee_added_later_is_recognized_without_restart(self):
         users = []
         svc = FaceIdService(self.db, _Cfg(users))

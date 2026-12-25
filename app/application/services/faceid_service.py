@@ -144,7 +144,7 @@ class FaceIdService:
 
         self._cache: list[tuple[str, str, np.ndarray]] = []
         self._cache_loaded = False
-        self._cached_active: set[str] | None = None
+        self._cached_active: dict[str, str] | None = None
         self._last_sync = time.monotonic()
 
     SYNC_INTERVAL = 30.0
@@ -159,7 +159,7 @@ class FaceIdService:
             return
         self._last_sync = now
         try:
-            if self.enroll_from_settings_users() or self._active_employee_ids() != self._cached_active:
+            if self.enroll_from_settings_users() or self._active_signatures() != self._cached_active:
                 self._cache_loaded = False
         except Exception:
             pass
@@ -340,7 +340,8 @@ class FaceIdService:
             return None
         emb = self._recognizer.feature(aligned).flatten().astype(np.float32)
         emb /= (np.linalg.norm(emb) + 1e-8)
-        return {"emb": emb, "quality": quality, "face_px": float(face[2]) / scale}
+        return {"emb": emb, "quality": quality, "face_px": float(face[2]) / scale,
+                "box": [float(v) / scale for v in face[:4]], "det": float(face[14])}
 
     @staticmethod
     def _quality(face, aligned: np.ndarray, scale: float) -> float:
@@ -415,10 +416,11 @@ class FaceIdService:
 
     # ── Cache ────────────────────────────────────────────────────────────
 
-    def _active_employee_ids(self) -> set[str] | None:
+    def _active_signatures(self) -> dict[str, str] | None:
+        """Faol xodimlar: ID → hozirgi rasmlari imzosi."""
         try:
             return {
-                str(u.get("employee_id", "")).strip()
+                str(u.get("employee_id", "")).strip(): _photos_signature(user_photo_paths(u))
                 for u in self.cfg.get_users()
                 if u.get("active", True) and str(u.get("employee_id", "")).strip()
             }
@@ -428,12 +430,14 @@ class FaceIdService:
     def _ensure_cache(self) -> None:
         if self._cache_loaded:
             return
-        # O'chirilgan / nofaol xodimlar bazada qolgan bo'lsa ham tanilmasin
-        active = self._active_employee_ids()
+        # O'chirilgan / nofaol xodimlar bazada qolgan bo'lsa ham tanilmasin. Rasmi yo'qolgan
+        # yoki yuzsiz rasmga almashgan xodimning eski izi ham: u boshqa odamniki bo'lishi mumkin.
+        active = self._active_signatures()
         rows = self.db.get_face_embeddings(self.model_version)
         cache = []
         for row in rows:
-            if active is not None and str(row["employee_id"]) not in active:
+            sig = None if active is None else active.get(str(row["employee_id"]))
+            if active is not None and (not sig or sig != (row["source_sig"] or "")):
                 continue
             try:
                 emb  = pickle.loads(row["embedding"])

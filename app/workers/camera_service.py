@@ -89,6 +89,15 @@ def draw_detections(frame, detections: list[dict]):
 
 # ── DetectorGroup ─────────────────────────────────────────────────────────────
 
+# Isitish va ish chaqiruvida BIR XIL bo'lishi shart: YOLO26 (NMS'siz) max_det'ni birinchi
+# predict'da modelga qotiradi — isitishda 1 berilsa, keyin har kadrda 1 ta obyekt topadi.
+MAX_DET = 100
+
+# Shundan keyin AI "nosog'lom" — boshqaruvchi uni qayta ishga tushiradi
+MAX_ERRORS = 20      # ketma-ket xato
+HANG_S = 120.0       # bitta model chaqiruvi shuncha davom etsa — drayver osilgan
+
+
 class DetectorGroup(threading.Thread):
     """
     Kameralar guruhi uchun batch YOLO inference thread'i.
@@ -158,6 +167,24 @@ class DetectorGroup(threading.Thread):
         self.fps = 0.0
         self._count = 0
         self._fps_time = time.time()
+        self.errors = 0                         # ketma-ket muvaffaqiyatsiz urinishlar
+        self._busy_since: float | None = None   # model chaqiruvi boshlangan payt
+
+    def _failed(self, exc: Exception) -> None:
+        """Xato AI oqimini to'xtatmaydi: yoziladi va keyingi kadrda qayta uriniladi."""
+        self._busy_since = None
+        self.errors += 1
+        if self.errors == 1 or self.errors % 60 == 0:
+            _log.error("DetectorGroup-%s xato (ketma-ket %s): %s", self.group_id, self.errors, exc,
+                       exc_info=exc)
+        if isinstance(exc, torch.cuda.OutOfMemoryError):
+            torch.cuda.empty_cache()
+        self._stop_event.wait(1)
+
+    def healthy(self) -> bool:
+        busy = self._busy_since
+        return (self.is_alive() and self.errors < MAX_ERRORS
+                and (busy is None or time.monotonic() - busy < HANG_S))
 
     def _warmup(self):
         """
@@ -169,7 +196,7 @@ class DetectorGroup(threading.Thread):
             dummy = np.zeros((360, 640, 3), dtype=np.uint8)
             kwargs: dict = {
                 "conf": self.confidence, "imgsz": self.imgsz,
-                "verbose": False, "max_det": 1,
+                "verbose": False, "max_det": MAX_DET,
             }
             if not self._is_engine:
                 kwargs["device"] = self.device
@@ -186,66 +213,75 @@ class DetectorGroup(threading.Thread):
         self._warmup()
 
         while not self._stop_event.is_set():
-            now = time.perf_counter()
+            try:
+                self._step()
+            except Exception as exc:
+                self._failed(exc)
 
-            ready, skipped = (self._collect_ordered(now) if self._ordered
-                              else self._collect_latest(now))
-            if not ready:
-                if not skipped:
-                    time.sleep(0.004)  # yangi frame kutish
+    def _step(self):
+        now = time.perf_counter()
+
+        ready, skipped = (self._collect_ordered(now) if self._ordered
+                          else self._collect_latest(now))
+        if not ready:
+            if not skipped:
+                time.sleep(0.004)  # yangi frame kutish
+            return
+
+        processed = 0
+        for start in range(0, len(ready), self.batch_size):
+            chunk = ready[start:start + self.batch_size]
+            frames = [snap.frame for _, snap in chunk]
+
+            kwargs: dict = {
+                "conf": self.predict_conf,
+                "imgsz": self.imgsz,
+                "verbose": False,
+                "max_det": MAX_DET,
+                "save": False,
+                "save_txt": False,
+            }
+            if not self._is_engine:
+                kwargs["device"] = self.device
+                kwargs["half"] = self.half
+
+            self._busy_since = time.monotonic()
+            try:
+                predictions = self.model.predict(frames, **kwargs)
+            except Exception as exc:
+                self._failed(exc)
                 continue
+            self._busy_since = None
 
-            processed = 0
-            for start in range(0, len(ready), self.batch_size):
-                chunk = ready[start:start + self.batch_size]
-                frames = [snap.frame for _, snap in chunk]
+            with self._lock:
+                for (idx, snap), frame, pred in zip(chunk, frames, predictions):
+                    reader = self.readers[idx]
+                    dets = parse_detections(pred, self.model.names)
+                    h, w = frame.shape[:2]
+                    res = DetectionResult(
+                        camera_id=reader.cam_id,
+                        timestamp=snap.timestamp,
+                        completed_at=time.perf_counter(),
+                        fps=getattr(snap, "fps", 0.0) or getattr(reader, "fps", 0.0),
+                        frame_width=w,
+                        frame_height=h,
+                        detections=dets,
+                        raw_frame=frame,
+                        seq=int(getattr(snap, "seq", 0) or 0),
+                    )
+                    self._results[reader.cam_id] = res
+                    self._result_q[reader.cam_id].append(res)
+                    processed += 1
 
-                kwargs: dict = {
-                    "conf": self.predict_conf,
-                    "imgsz": self.imgsz,
-                    "verbose": False,
-                    "max_det": 100,
-                    "save": False,
-                    "save_txt": False,
-                }
-                if not self._is_engine:
-                    kwargs["device"] = self.device
-                    kwargs["half"] = self.half
-
-                try:
-                    predictions = self.model.predict(frames, **kwargs)
-                except Exception as exc:
-                    _log.error("DetectorGroup-%s inference xato: %s", self.group_id, exc)
-                    time.sleep(1)
-                    continue
-
-                with self._lock:
-                    for (idx, snap), frame, pred in zip(chunk, frames, predictions):
-                        reader = self.readers[idx]
-                        dets = parse_detections(pred, self.model.names)
-                        h, w = frame.shape[:2]
-                        res = DetectionResult(
-                            camera_id=reader.cam_id,
-                            timestamp=snap.timestamp,
-                            completed_at=time.perf_counter(),
-                            fps=getattr(snap, "fps", 0.0) or getattr(reader, "fps", 0.0),
-                            frame_width=w,
-                            frame_height=h,
-                            detections=dets,
-                            raw_frame=frame,
-                            seq=int(getattr(snap, "seq", 0) or 0),
-                        )
-                        self._results[reader.cam_id] = res
-                        self._result_q[reader.cam_id].append(res)
-                        processed += 1
-
-            now = time.time()
-            self._count += processed
-            elapsed = now - self._fps_time
-            if elapsed >= 1.0:
-                self.fps = self._count / elapsed
-                self._count = 0
-                self._fps_time = now
+        if processed:
+            self.errors = 0
+        now = time.time()
+        self._count += processed
+        elapsed = now - self._fps_time
+        if elapsed >= 1.0:
+            self.fps = self._count / elapsed
+            self._count = 0
+            self._fps_time = now
 
     def _collect_ordered(self, now: float) -> tuple[list, bool]:
         """Har reader'ning tartibli navbatidan kadrlar (PTS vaqti bilan).
@@ -432,6 +468,21 @@ class CameraService:
                 return "AI model yuklanishi juda uzoq davom etdi"
             return self.last_error
 
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
+
+    def retry(self) -> str | None:
+        """Oxirgi yuklash xato tugagan bo'lsa qayta urinadi. Qaytaradi: xato matni yoki None."""
+        with self._cond:
+            if self.last_error is None:
+                return None          # boshqa kamera allaqachon tiklagan
+        return self.wait_ready(self._schedule_restart())
+
+    def healthy(self) -> bool:
+        with self._lock:
+            return all(g.healthy() for g in self._groups)
+
     def _restart_groups(self):
         with self._restart_lock:
             with self._cond:
@@ -600,6 +651,13 @@ def svc_unregister(cam_id: int, reader=None, svc: CameraService | None = None) -
             svc = _svc
     if svc is not None:
         svc.remove_camera(cam_id, reader)
+
+
+def svc_healthy() -> bool:
+    """AI oqimlari tirikmi (servis yo'q yoki hali yuklanmagan bo'lsa — True)."""
+    with _svc_lock:
+        svc = _svc
+    return svc is None or svc.healthy()
 
 
 def svc_destroy() -> None:

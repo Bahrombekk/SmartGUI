@@ -9,23 +9,30 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
+from pathlib import Path
 from queue import Empty, Full, Queue
 from typing import Callable
 
 import numpy as np
 
+from app.application.services.best_shot import BestShot
 from app.application.services.violation_service import ViolationService
+from app.domain import curfew
+from app.domain.violation_types import AFTER_HOURS
 
 
 class ViolationRuntime:
     """Buzilishlarni throttle qiladi va DB/file/notification yozuvini fon threadga beradi."""
 
-    def __init__(self, cfg, db, *, emit_payload: Callable[[dict], None], emit_error: Callable[[str], None]):
+    def __init__(self, cfg, db, *, emit_payload: Callable[[dict], None], emit_error: Callable[[str], None],
+                 emit_evidence: Callable[[dict], None] | None = None):
         self.cfg = cfg
         self.db = db
         self.violation_service = ViolationService(db)
         self.emit_payload = emit_payload
         self.emit_error = emit_error
+        self.emit_evidence = emit_evidence
+        self.best_shot = BestShot()
 
         self.today_count = 0      # butun tizim bo'yicha (status satri uchun)
         self.camera_today = 0     # faqat shu kamera (kamera kartalari/statistika uchun)
@@ -33,6 +40,8 @@ class ViolationRuntime:
         self.spatial_violations: deque[dict] = deque(maxlen=256)
         self.no_helmet_frames: dict[int, int] = {}
         self.access_frames: dict[int, int] = {}
+        self.after_hours_frames: dict[int, int] = {}
+        self._after_hours_last = float("-inf")     # shu kameradagi oxirgi xabar (monotonic)
         self.notifier = None
         self.backend = None
         self._running = False
@@ -125,11 +134,48 @@ class ViolationRuntime:
                 person["is_new_violation"] = False
         return persons
 
+    def after_hours_active(self) -> bool:
+        return curfew.camera_active(self.cfg, getattr(self.cfg, "camera_id", None))
+
+    def _after_hours_cooling(self) -> bool:
+        gap = 60.0 * max(0.0, float(self.cfg.get("after_hours_repeat_min", 5) or 0))
+        return time.monotonic() - self._after_hours_last < gap
+
+    def mark_after_hours_candidates(self, persons: list[dict]) -> list[dict]:
+        """Taqiqlangan vaqt: tasdiqlangan har qanday odam — hodisa (shlemidan qat'i nazar).
+
+        Bir odam bir marta yoziladi; bitta kameradan xabarlar `after_hours_repeat_min`
+        daqiqadan tez-tez kelmaydi (track ID almashsa ham bezor qilmaydi)."""
+        threshold = max(1, int(self.cfg.get("confirmation_threshold", 10)))
+        self._active_ids = {p["track_id"] for p in persons}
+        self.no_helmet_frames.clear()
+        self.after_hours_frames = {
+            k: v for k, v in self.after_hours_frames.items() if k in self._active_ids}
+        cooling = self._after_hours_cooling()
+        for person in persons:
+            tid = person["track_id"]
+            person["is_new_violation"] = False
+            person["violation_type"] = AFTER_HOURS
+            if person.get("coasting"):
+                continue
+            if not person.get("track_confirmed", True):
+                self.after_hours_frames[tid] = 0
+                continue
+            self.after_hours_frames[tid] = self.after_hours_frames.get(tid, 0) + 1
+            person["is_new_violation"] = (
+                not cooling
+                and self.after_hours_frames[tid] >= threshold
+                and (tid, AFTER_HOURS) not in self.saved_violations
+            )
+        return persons
+
     def handle_violation(self, frame: np.ndarray, person: dict, violation_type: str = "no_helmet") -> None:
         track_id = person.get("track_id", -1)
         key = (track_id, violation_type)
         if key in self.saved_violations or self.is_spatial_duplicate(person, violation_type):
             return
+        if violation_type == AFTER_HOURS and self._after_hours_cooling():
+            return      # shu kadrdagi ikkinchi odam — bitta xabar yetarli
         self.saved_violations.add(key)
         self.remember_spatial_violation(person, violation_type)
         try:
@@ -145,9 +191,72 @@ class ViolationRuntime:
                 "violations_dir": self.cfg.violations_dir,
                 "save_files": self.cfg.save_violations,
             })
+            if violation_type == AFTER_HOURS:
+                self._after_hours_last = time.monotonic()
+            if self.cfg.save_violations:
+                self.best_shot.start(track_id)
         except Full:
             self.saved_violations.discard(key)
             self.emit_error("Buzilish saqlash navbati to'lib qoldi")
+
+    def flush_best_shots(self, *, everything: bool = False, live_ids: set[int] | None = None) -> None:
+        """Yaxshiroq yuz kadrlarini yozish navbatiga beradi (hodisa yozuvidan keyin turadi)."""
+        for shot in self.best_shot.due(time.monotonic(), everything=everything, live_ids=live_ids):
+            try:
+                self._save_queue.put_nowait({
+                    "best_shot": shot, "camera_name": self.cfg.camera_name,
+                    "camera_id": getattr(self.cfg, "camera_id", None),
+                    "violations_dir": self.cfg.violations_dir})
+            except Full:
+                return      # dalil saqlangan; bu faqat qo'shimcha rasm
+
+    def queue_identity(self, track_id: int, employee_id: str, name: str, confidence: float) -> None:
+        """Keyinroq tanilgan xodimni hodisaga qo'shadi.
+
+        Yozuv navbati orqali: hodisaning o'zi hali navbatda bo'lsa, undan keyin bajariladi."""
+        try:
+            self._save_queue.put_nowait({"identity": {
+                "track_id": track_id, "camera_name": self.cfg.camera_name, "since": int(time.time()) - 900,
+                "employee_id": employee_id, "employee_name": name, "identity_confidence": float(confidence)}})
+        except Full:
+            self.emit_error("Xodimni hodisaga qo'shib bo'lmadi: saqlash navbati to'la")
+
+    def _save_identity(self, d: dict) -> None:
+        n = self.db.update_violation_identity(
+            d["track_id"], d["camera_name"], d["employee_id"], d["employee_name"],
+            d["identity_confidence"], since_ts=d["since"])
+        if n and self._running and self.emit_evidence is not None:
+            self.emit_evidence(dict(d))
+
+    def _save_best_shot(self, item: dict) -> None:
+        shot = item["best_shot"]
+        if shot["image"] is not None and not self._store_best_shot(item):
+            return
+        if shot["notify"] and self.notifier is not None:
+            self.db.add_telegram_edit_jobs(shot["track_id"], item["camera_name"], shot["since"])
+
+    def _store_best_shot(self, item: dict) -> bool:
+        shot = item["best_shot"]
+        path = self.violation_service.file_storage.save_face_image(
+            shot["image"], item["violations_dir"], shot["track_id"], item["camera_id"])
+        if not path:
+            return False
+        try:
+            old = self.db.update_violation_face(
+                shot["track_id"], item["camera_name"], path, shot["since"])
+        except Exception:
+            Path(path).unlink(missing_ok=True)
+            raise
+        for p in ([path] if old is None else old):   # None — hodisa saqlanmagan, rasm egasiz
+            try:
+                Path(p).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if old is not None and self._running and self.emit_evidence is not None:
+            self.emit_evidence({"track_id": shot["track_id"], "camera_id": item["camera_id"],
+                                "camera_name": item["camera_name"], "since": shot["since"],
+                                "face_path": path})
+        return old is not None
 
     def remember_spatial_violation(self, person: dict, violation_type: str) -> None:
         cx, cy, _ = self.box_center_size(person)
@@ -212,6 +321,7 @@ class ViolationRuntime:
         self.spatial_violations.clear()
         self.no_helmet_frames.clear()
         self.access_frames.clear()
+        self.after_hours_frames.clear()
 
     def _writer_loop(self) -> None:
         while True:
@@ -225,6 +335,18 @@ class ViolationRuntime:
             if item is None:
                 self._save_queue.task_done()
                 break
+
+            if "best_shot" in item or "identity" in item:
+                try:
+                    if "identity" in item:
+                        self._save_identity(item["identity"])
+                    else:
+                        self._save_best_shot(item)
+                except Exception as exc:
+                    self.emit_error(f"Hodisani to'ldirishda xatolik: {exc}")
+                finally:
+                    self._save_queue.task_done()
+                continue
 
             try:
                 event = self.violation_service.register_violation(
@@ -252,11 +374,13 @@ class ViolationRuntime:
                     self._today_cache_ts = now
                 else:
                     # Yangi violation kirgani uchun cache'ni inkrementlash
-                    self._cached_today += 1
+                    if item.get("violation_type") != AFTER_HOURS:
+                        self._cached_today += 1
                     if item.get("violation_type", "no_helmet") == "no_helmet":
                         self._cached_no_helmet += 1
                 self.today_count = self._cached_today
-                self.camera_today += 1
+                if item.get("violation_type") != AFTER_HOURS:
+                    self.camera_today += 1
                 payload = event.to_payload()
                 payload["today_count"] = self._cached_today
                 payload["no_helmet_count"] = self._cached_no_helmet
@@ -266,6 +390,8 @@ class ViolationRuntime:
                 track_id = int(item.get("track_id", -1))
                 if track_id >= 0:
                     self.saved_violations.discard((track_id, item.get("violation_type", "no_helmet")))
+                if item.get("violation_type") == AFTER_HOURS:
+                    self._after_hours_last = float("-inf")   # saqlanmadi — keyingi kadrda qayta urinadi
                 self.emit_error(f"Buzilishni saqlashda xatolik: {exc}")
             finally:
                 self._save_queue.task_done()

@@ -46,6 +46,11 @@
   "no_helmet_class_ids": [
     2
   ],
+  "after_hours_enabled": false,
+  "after_hours_start": "22:00",
+  "after_hours_end": "05:00",
+  "after_hours_repeat_min": 5,
+  "after_hours_off_cameras": [],
   "telegram_enabled": false,
   "telegram_token": "",
   "telegram_chat_ids": [],

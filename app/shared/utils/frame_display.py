@@ -5,6 +5,8 @@ import cv2
 import numpy as np
 from PyQt6.QtGui import QImage
 
+from app.domain.violation_types import is_after_hours
+
 
 def resize_for_display(frame: np.ndarray, max_width: int) -> np.ndarray:
     """Frame kengligini cheklaydi, aspect ratio saqlanadi."""
@@ -66,7 +68,9 @@ def draw_helmet_overlay(
                 continue
             x1, y1, x2, y2 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
             has_helmet = person.get("has_helmet")
-            if has_helmet is True:
+            if is_after_hours(person):
+                color = (0, 140, 255)      # taqiqlangan vaqt — shlem holati ko'rsatilmaydi
+            elif has_helmet is True:
                 color = (0, 200, 0)
             elif has_helmet is False:
                 color = (0, 0, 220)

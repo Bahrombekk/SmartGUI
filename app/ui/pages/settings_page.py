@@ -17,17 +17,21 @@ import re
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QRectF, QUrl
+from PyQt6.QtCore import Qt, QTime, QTimer, pyqtSignal, QRectF, QUrl
 from PyQt6.QtGui import QColor, QPainter, QDesktopServices
 from PyQt6.QtWidgets import (QWidget, QFrame, QHBoxLayout, QVBoxLayout, QStackedWidget,
                              QScrollArea, QLabel, QFileDialog, QMessageBox, QDialog,
-                             QSizePolicy)
+                             QSizePolicy, QTimeEdit)
 
 from app import __version__
 from app.ui import fz
 from app.ui.widgets.app_dialog import AppMessageBox, AppInputDialog
 from app.ui.widgets.toast import show_toast
-from app.config.settings_manager import MAX_CAMERAS, MODEL_PRESETS, model_preset_index
+from app.config.settings_manager import (
+    DEFAULT_IMGSZ, MAX_CAMERAS, MODEL_PRESETS, PRESET_IMGSZ, model_preset_index,
+)
+from app.domain import curfew
+from app.shared import winsys
 from app.shared.paths import resolve_model_path
 
 _RESTART_KEYS = {
@@ -44,6 +48,7 @@ _RESTART_KEYS = {
 MENU = [
     ("model", "cpu", "AI model"),
     ("cameras", "box", "Kameralar"),
+    ("curfew", "shield_alert", "Taqiqlangan vaqt"),
     ("telegram", "send", "Telegram"),
     ("backend", "server", "Backend API"),
     ("faceid", "users", "FaceID"),
@@ -195,7 +200,7 @@ class SettingsPage(QWidget):
         self._pages: dict[str, int] = {}
         builders = {
             "model": self._page_model, "cameras": self._page_cameras,
-            "telegram": self._page_telegram, "backend": self._page_backend,
+            "curfew": self._page_curfew, "telegram": self._page_telegram, "backend": self._page_backend,
             "faceid": self._page_faceid, "storage": self._page_storage,
             "appearance": self._page_appearance, "about": self._page_about,
         }
@@ -412,9 +417,29 @@ class SettingsPage(QWidget):
 
     def _on_model_preset(self, i: int):
         if 0 <= i < len(MODEL_PRESETS):
+            old = model_preset_index(self._model_path.text())
             self._model_path.setText(MODEL_PRESETS[i][1])
+            self._sync_preset_imgsz(old, i)
             self._changed()
             self._update_model_desc()
+
+    def _sync_preset_imgsz(self, old: int, new: int):
+        """Model o'z o'lchamini talab qilsa — o'shanga o'tadi; undan chiqilganda oldingisi qaytadi."""
+        need = PRESET_IMGSZ.get(MODEL_PRESETS[new][1])
+        had = PRESET_IMGSZ.get(MODEL_PRESETS[old][1]) if old >= 0 else None
+        seg, values = self._segs["yolo_imgsz"]
+        cur = values[seg.current()] if seg.current() >= 0 else None
+        if need:
+            if not had:
+                self._prev_imgsz = cur
+            target = need
+        elif had and cur == had:
+            target = getattr(self, "_prev_imgsz", None) or DEFAULT_IMGSZ
+        else:
+            return
+        if target != cur:
+            seg.set_current(values.index(target))
+            seg._touched = True
 
     def _sync_model_preset(self):
         """Yo'l presetga mos bo'lsa segment yonadi; boshqa fayl — hech biri tanlanmaydi."""
@@ -558,6 +583,14 @@ class SettingsPage(QWidget):
             self._cams_card.add_row(fz.SettingRow(c.get("name", f"Kamera {cid}"), desc,
                                                   fz.hbox(ed, rm, 6, tg, spacing=6)))
 
+        self._ah_cams.clear_rows()
+        for c in cams:
+            cid = c.get("id")
+            tg = fz.Toggle(cid not in self._ah_off)
+            tg.toggled.connect(lambda v, i=cid: self._toggle_curfew_camera(i, v))
+            self._ah_cams.add_row(fz.SettingRow(c.get("name", f"Kamera {cid}"),
+                                                deps.get(c.get("department_id"), "—"), tg))
+
         self._deps_card.desc.setText(f"{len(deps)} ta bo‘lim")
         self._deps_card.clear_rows()
         for d in self.cfg.get_departments():
@@ -684,6 +717,51 @@ class SettingsPage(QWidget):
     # ════════════════════════════════════════════════════════════════════
     #  Telegram / Backend / FaceID / Saqlash / Ko'rinish / Dastur haqida
     # ════════════════════════════════════════════════════════════════════
+    # ════════════════════════════════════════════════════════════════════
+    #  Taqiqlangan vaqt
+    # ════════════════════════════════════════════════════════════════════
+    def _time_edit(self) -> QTimeEdit:
+        e = QTimeEdit()
+        e.setDisplayFormat("HH:mm")
+        e.setButtonSymbols(QTimeEdit.ButtonSymbols.NoButtons)
+        e.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        e.setFixedSize(76, 31)
+        e.setStyleSheet(
+            f"QTimeEdit {{ background:{fz.INPUT}; color:{fz.TEXT}; border:1px solid {fz.BORDER}; border-radius:7px;"
+            f"selection-background-color:{fz.ACCENT}; selection-color:{fz.ON_ACCENT}; {fz.css_font(13, 500, True)} }}"
+            f"QTimeEdit:focus {{ border-color:{fz.ACCENT}; }}")
+        e.timeChanged.connect(lambda _: (self._changed(), self._update_curfew_desc()))
+        return e
+
+    def _page_curfew(self) -> QWidget:
+        w, lay = self._page()
+        c = fz.SettingsCard("Taqiqlangan vaqt", "Shu oraliqda kamerada odam ko‘rinsa — alohida hodisa va xabar")
+        self._ah_enabled = self._toggle()
+        c.add_row(fz.SettingRow("Nazoratni yoqish", "Bu vaqtda shlem emas, odamning o‘zi hodisa bo‘ladi",
+                                self._ah_enabled))
+        self._ah_from, self._ah_to = self._time_edit(), self._time_edit()
+        self._ah_row = fz.SettingRow("Vaqt oralig‘i", "", fz.hbox(
+            self._ah_from, fz.label("—", 13, 400, fz.MUTED), self._ah_to, spacing=8))
+        c.add_row(self._ah_row)
+        c.add_row(fz.SettingRow("Xabarlar oralig‘i", "Bitta kameradan shundan tez-tez xabar kelmaydi",
+                                self._seg("after_hours_repeat_min", [1, 5, 15, 30, 60],
+                                          ["1 daq", "5 daq", "15 daq", "30 daq", "1 soat"])))
+        self._ah_note = fz.SettingRow("Xabar qayerga boradi", "")
+        c.add_row(self._ah_note)
+        self._ah_off: set = set()
+        self._ah_cams = fz.SettingsCard("Qaysi kameralarda", "Ko‘cha yoki yo‘lga qaragan kamerani o‘chirib qo‘ying")
+        lay.addLayout(self._column(c), 1)
+        lay.addLayout(self._column(self._ah_cams), 1)
+        return w
+
+    def _update_curfew_desc(self):
+        self._ah_row.desc.setText(curfew.describe(self._ah_from.time().toString("HH:mm"),
+                                                  self._ah_to.time().toString("HH:mm")))
+
+    def _toggle_curfew_camera(self, cid, on: bool):
+        (self._ah_off.discard if on else self._ah_off.add)(cid)
+        self._changed()
+
     def _page_telegram(self) -> QWidget:
         w, lay = self._page()
         c = fz.SettingsCard("Telegram xabarnomalari", "Buzilish aniqlanganda bot orqali rasm bilan xabar yuboriladi")
@@ -763,12 +841,15 @@ class SettingsPage(QWidget):
 
     def _page_appearance(self) -> QWidget:
         w, lay = self._page()
-        c = fz.SettingsCard("Ko‘rinish", "Yuqori panel ma’lumotlari")
+        c = fz.SettingsCard("Ko‘rinish", "Yuqori panel va ishga tushish")
         self._site = self._edit("Zavod №1", 240)
         c.add_row(fz.SettingRow("Obyekt nomi", "Yuqori panelda “SafeZone” yonida ko‘rsatiladi", self._site))
         self._initials = self._edit("BM", 80)
         self._initials.setMaxLength(2)
         c.add_row(fz.SettingRow("Operator", "Avatar bosh harflari (2 ta harf)", self._initials))
+        self._autostart = self._toggle()
+        c.add_row(fz.SettingRow("Windows bilan birga ochilsin", "Kompyuter qayta yonsa, dastur o‘zi ishga tushadi",
+                                self._autostart))
         lay.addLayout(self._column(c), 1)
         lay.addStretch(1)
         return w
@@ -884,6 +965,14 @@ class SettingsPage(QWidget):
             self._site.setText(str(c.get("site_name", "") or ""))
             self._initials.setText(str(c.get("operator_initials", "") or ""))
 
+            self._autostart.set_checked(winsys.autostart_enabled())
+            self._ah_enabled.set_checked(bool(c.get("after_hours_enabled", False)))
+            for e, key, std in ((self._ah_from, "after_hours_start", 1320), (self._ah_to, "after_hours_end", 300)):
+                m = curfew.parse_hhmm(c.get(key))
+                e.setTime(QTime(*divmod(std if m is None else m, 60)))
+            self._ah_off = set(c.get("after_hours_off_cameras", []) or [])
+            self._update_curfew_desc()
+
             self._refresh_cameras()
             self._refresh_status()
         finally:
@@ -893,6 +982,11 @@ class SettingsPage(QWidget):
     def _refresh_status(self):
         c = self.cfg
         self._menu_items["telegram"].set_status(bool(c.get("telegram_enabled")) and bool(c.get("telegram_token")))
+        self._menu_items["curfew"].set_status(bool(c.get("after_hours_enabled")))
+        tg_on = bool(c.get("telegram_enabled")) and bool(c.get("telegram_token"))
+        self._ah_note.desc.setText(("Telegram va Hodisalar sahifasi" if tg_on else
+                                    "Faqat Hodisalar sahifasi — Telegram o‘chiq")
+                                   + ("" if c.get("ai_model_enabled") else " · AI model ham o‘chiq, nazorat ishlamaydi"))
         self._menu_items["backend"].set_status(bool(c.get("backend_enabled")) and bool(c.get("backend_url")))
         self._menu_items["faceid"].set_status(bool(c.get("faceid_enabled")))
         cams = c.get_cameras()
@@ -955,12 +1049,24 @@ class SettingsPage(QWidget):
             "faceid_threshold": round(float(self._face_thr.value()), 2),
             "violations_dir": self._viol_dir.text().strip(),
             "keep_files_days": int(self._keep_days.value()),
+            "after_hours_enabled": self._ah_enabled.is_checked(),
+            "after_hours_start": self._ah_from.time().toString("HH:mm"),
+            "after_hours_end": self._ah_to.time().toString("HH:mm"),
+            "after_hours_off_cameras": sorted(self._ah_off),
             "site_name": self._site.text().strip(),
             "operator_initials": self._initials.text().strip().upper(),
         }
         for key in self._segs:
             data[key] = self._seg_value(key)
         changed = [k for k, v in data.items() if self.cfg.get(k) != v]
+        auto = self._autostart.is_checked()
+        if auto != winsys.autostart_enabled():
+            if not winsys.set_autostart(auto):
+                show_toast(self, "Windows bilan birga ochilishni sozlab bo‘lmadi", "error")
+            elif not changed:
+                self._set_dirty(False)
+                show_toast(self, "Sozlamalar saqlandi", "success")
+                return
         if not changed:
             self._set_dirty(False)
             show_toast(self, "O‘zgarish yo‘q", "info")

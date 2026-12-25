@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (QWidget, QFrame, QLabel, QHBoxLayout, QVBoxLayout,
 
 from app.ui import fz
 from app.ui.async_task import run_async
+from app.domain.violation_types import badge, is_after_hours, short_label
 from app.ui.widgets.feed_view import FeedView
 
 ALERT_HOLD_S = 90          # plitkada "SHLEM YO'Q" qancha turadi
@@ -37,7 +38,7 @@ NEW_EVENT_S = 15 * 60      # "yangi" nuqtasi
 
 def _load_image(ev: dict) -> QImage | None:
     """Hodisa rasmini kichraytirib o'qiydi (QImage — fon thread'ida ham xavfsiz)."""
-    for key in ("crop_path", "full_path"):
+    for key in ("face_path", "crop_path", "full_path"):
         pth = ev.get(key)
         if pth:
             p = Path(pth) if Path(pth).is_absolute() else Path.cwd() / pth
@@ -277,7 +278,7 @@ class _LiveCard(QFrame):
         super().__init__(parent)
         self.setObjectName("fzLive")
         self.setStyleSheet(f"QFrame#fzLive {{ background:{fz.CARD_DEEP}; border:1px solid {fz.BORDER}; border-radius:12px; }}")
-        self.feed = FeedView(radius=11, bg=fz.CARD_DEEP, gradient_h=110, parent=self)
+        self.feed = FeedView(radius=11, bg=fz.CARD_DEEP, gradient_h=110, cover=False, parent=self)
         self._video = self.feed
         self.zone = _ZoneLayer(self, self.feed)
         self.feed.frame_size_changed.connect(self._place)
@@ -518,7 +519,7 @@ class _AlertCard(QFrame):
         self.dot.set_color(fz.RED)
         fz.restyle(self.kicker, 10.5, 700, fz.RED, mono=True, tracking=1)
         self.kicker.setText("FAOL OGOHLANTIRISH")
-        self.title.setText("Shlemsiz ishchi aniqlandi")
+        self.title.setText("Taqiqlangan vaqtda odam aniqlandi" if is_after_hours(data) else "Shlemsiz ishchi aniqlandi")
         cam = data.get("camera_name") or "Kamera"
         tid = data.get("track_id")
         tid_s = f"{int(tid):04d}" if isinstance(tid, (int, float)) and tid >= 0 else "—"
@@ -638,7 +639,10 @@ class _CamTile(QFrame):
         self.name.setGeometry(22, y, name_w, 18)
         self.fps.setGeometry(W - 80, y + 1, 66, 16)
 
-    def set_alert(self, v: bool):
+    def set_alert(self, v: bool, text: str = ""):
+        if text:
+            self.badge.set_text(text)
+            self.badge.adjustSize()
         if v != self._alert:
             self._alert = v
             self.badge.setVisible(v)
@@ -899,6 +903,7 @@ class DashboardPage(QWidget):
         self._hourly = [0] * 24
         self._event_hours: list[float] = []
         self._no_helmet_today = 0
+        self._alert_curfew: dict[int, bool] = {}
         self._total_persons = 0
         self._helmet_counts: dict[int, dict] = {}
         self._persons_hist: list[int] = []
@@ -1208,6 +1213,23 @@ class DashboardPage(QWidget):
         self._search = (text or "").strip().lower()
         self._layout_tiles()
 
+    def on_evidence(self, data: dict):
+        """Hodisadagi odam kameraga yaqinlashdi — ogohlantirish va ro'yxat rasmi yangilanadi."""
+        for i, ev in enumerate(self._recent):
+            if (ev.get("track_id") != data["track_id"] or ev.get("camera_name") != data["camera_name"]
+                    or float(ev.get("timestamp") or 0) < data["since"]):
+                continue
+            if "face_path" not in data:
+                ev.update({k: data[k] for k in ("employee_id", "employee_name") if k in data})
+                continue
+            ev["face_path"] = data["face_path"]
+            for k in ("_crop_pixmap", "_pm", "_img"):
+                ev.pop(k, None)
+            if i == 0 and self.alert._active:
+                conf = ev.get("confidence")
+                self.alert.thumb.set_data(self._load_pm(ev), float(conf) if conf is not None else None, True)
+            self._render_events()
+
     def on_violation(self, data: dict):
         data = dict(data)
         ts = float(data.get("timestamp") or time.time())
@@ -1220,17 +1242,21 @@ class DashboardPage(QWidget):
             cid = int(cid)
         except (TypeError, ValueError):
             cid = None
+        curfew = is_after_hours(data)      # shlem statistikasiga qo'shilmaydi
         if cid is not None:
-            self._viol_today_cam[cid] = self._viol_today_cam.get(cid, 0) + 1
+            if not curfew:
+                self._viol_today_cam[cid] = self._viol_today_cam.get(cid, 0) + 1
+            self._alert_curfew[cid] = curfew
             self._alert_until[cid] = time.time() + ALERT_HOLD_S
             t = self._tiles.get(cid)
             if t is not None:
-                t.set_alert(True)
+                t.set_alert(True, badge(data))
         d = dt.datetime.fromtimestamp(ts)
-        self._hourly[d.hour] += 1
+        if not curfew:
+            self._hourly[d.hour] += 1
         self._event_hours.append(d.hour + d.minute / 60)
         nh = data.get("no_helmet_count")
-        self._no_helmet_today = int(nh) if nh is not None else self._no_helmet_today + 1
+        self._no_helmet_today = int(nh) if nh is not None else self._no_helmet_today + (not curfew)
         self._last_event_ts = ts
         self.alert.set_alert(data, pm if isinstance(pm, QPixmap) else self._load_pm(data))
         self._render_events()
@@ -1270,7 +1296,9 @@ class DashboardPage(QWidget):
             n = self._persons.get(self._selected, 0)
             alert = self._alert_until.get(self._selected, 0) > time.time()
             hc = self._helmet_counts.get(self._selected, {})
-            if alert or hc.get("no_helmet", 0) > 0:
+            if hc.get("after_hours", 0) > 0 or (alert and self._alert_curfew.get(self._selected)):
+                state = "taqiqlangan vaqtda odam bor"
+            elif alert or hc.get("no_helmet", 0) > 0:
                 state = "shlemsiz ishchi bor"
             elif not n:
                 state = "kadrda ishchi yo‘q"
@@ -1318,7 +1346,8 @@ class DashboardPage(QWidget):
         self.k_viol.set_danger(n > 0)
         self.k_viol.set_value(str(n))
         hour_ago = time.time() - 3600
-        last_hour = sum(1 for e in self._recent if float(e.get("timestamp", 0)) >= hour_ago)
+        last_hour = sum(1 for e in self._recent
+                        if float(e.get("timestamp", 0)) >= hour_ago and not is_after_hours(e))
         last_hour = max(last_hour, self._hourly[dt.datetime.now().hour])
         self.k_viol.set_pill(f"+{last_hour} / soat" if n else "", "red")
         now_h = dt.datetime.now().hour
@@ -1376,7 +1405,7 @@ class DashboardPage(QWidget):
                     pm = self._load_pm(e)
                     e["_pm"] = pm
                 r.set_event(e.get("camera_name") or "Kamera",
-                            " · ".join(x for x in ("Shlem yo‘q", tid_s) if x),
+                            " · ".join(x for x in (short_label(e), tid_s) if x),
                             dt.datetime.fromtimestamp(ts).strftime("%H:%M") if ts else "",
                             now - ts < NEW_EVENT_S, pm)
                 r.show()

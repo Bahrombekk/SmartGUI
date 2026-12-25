@@ -96,7 +96,7 @@ class RetentionTests(_Base):
     def test_worker_uses_separate_db_retention_and_respects_cleanup_files(self):
         vdir = self.root / "violations"
         vdir.mkdir()
-        old = vdir / "old.jpg"
+        old = vdir / "crop_1700000000_id1.jpg"
         old.write_bytes(b"x")
         past = time.time() - 30 * 86400
         os.utime(old, (past, past))
@@ -114,7 +114,7 @@ class RetentionTests(_Base):
     def test_files_of_unsynced_violations_are_protected_when_backend_enabled(self):
         vdir = self.root / "violations"
         vdir.mkdir()
-        keep = vdir / "keep.jpg"
+        keep = vdir / "crop_1700000000_id2.jpg"
         keep.write_bytes(b"x")
         past = time.time() - 30 * 86400
         os.utime(keep, (past, past))
@@ -210,12 +210,18 @@ class TelegramTests(_Base):
 
 class PermanentErrorTests(_Base):
     def test_classification(self):
-        for code, expected in ((400, True), (403, True), (422, True), (401, False),
+        for code, expected in ((400, True), (409, True), (422, True), (401, False),
+                               (403, False), (404, False), (405, False),
                                (408, False), (429, False), (500, False), (503, False)):
             exc = Exception("x")
             exc.response = _Resp(code)
             self.assertEqual(is_permanent_error(exc), expected, code)
         self.assertFalse(is_permanent_error(ConnectionError("down")))
+        # Login xatosi (400 bo'lsa ham) — sozlama muammosi, retry qilinadi
+        login_exc = Exception("login")
+        login_exc.response = _Resp(400)
+        login_exc.permanent = False
+        self.assertFalse(is_permanent_error(login_exc))
 
     def test_backend_400_is_rejected_and_not_backfilled(self):
         cfg = _Cfg(backend_enabled=True, telegram_enabled=False)

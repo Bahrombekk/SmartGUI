@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
 import re
 import socket
 from urllib.parse import unquote, urlsplit
@@ -43,17 +44,66 @@ def _read_response(sock: socket.socket) -> tuple[int, dict[str, str]]:
     return int(m.group(1)), headers
 
 
-def _auth_header(challenge: str, user: str, password: str, method: str, uri: str) -> str:
+_DIGEST_HASHES = {
+    "MD5": hashlib.md5,
+    "MD5-SESS": hashlib.md5,
+    "SHA-256": hashlib.sha256,
+    "SHA-256-SESS": hashlib.sha256,
+}
+
+
+def _parse_challenge(challenge: str) -> dict[str, str]:
+    """`realm="a, b", qop="auth,auth-int", algorithm=MD5` -> dict (kalitlar kichik harfda).
+
+    Qo'shtirnoq ichidagi vergul qiymatni bo'lmasligi kerak (qop="auth,auth-int")."""
+    out: dict[str, str] = {}
+    for key, quoted, bare in re.findall(r'(\w+)\s*=\s*(?:"([^"]*)"|([^\s,]+))', challenge):
+        out[key.lower()] = quoted if quoted or not bare else bare
+    return out
+
+
+def _auth_header(challenge: str, user: str, password: str, method: str, uri: str,
+                 *, nc: int = 1, cnonce: str | None = None) -> str | None:
+    """Basic yoki Digest (RFC 7616: qop=auth, opaque, MD5/SHA-256[-sess]) sarlavhasi.
+
+    None — kamera biz qo'llab-quvvatlamaydigan usulni so'rayapti."""
     if challenge.lower().startswith("basic"):
         token = base64.b64encode(f"{user}:{password}".encode()).decode()
         return f"Basic {token}"
-    params = dict(re.findall(r'(\w+)="?([^",]+)"?', challenge))
+    params = _parse_challenge(challenge)
     realm, nonce = params.get("realm", ""), params.get("nonce", "")
-    ha1 = hashlib.md5(f"{user}:{realm}:{password}".encode()).hexdigest()
-    ha2 = hashlib.md5(f"{method}:{uri}".encode()).hexdigest()
-    resp = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode()).hexdigest()
-    return (f'Digest username="{user}", realm="{realm}", nonce="{nonce}", '
-            f'uri="{uri}", response="{resp}"')
+    algorithm = params.get("algorithm", "MD5")
+    hfunc = _DIGEST_HASHES.get(algorithm.upper())
+    if hfunc is None:
+        return None
+
+    def h(text: str) -> str:
+        return hfunc(text.encode()).hexdigest()
+
+    qops = [q.strip().lower() for q in params.get("qop", "").split(",") if q.strip()]
+    if qops and "auth" not in qops:
+        return None  # faqat auth-int — oqim tanasini hashlash kerak, qo'llanmaydi
+    cnonce = cnonce or os.urandom(8).hex()
+    nc_str = f"{nc:08x}"
+
+    ha1 = h(f"{user}:{realm}:{password}")
+    if algorithm.upper().endswith("-SESS"):
+        ha1 = h(f"{ha1}:{nonce}:{cnonce}")
+    ha2 = h(f"{method}:{uri}")
+    if qops:
+        resp = h(f"{ha1}:{nonce}:{nc_str}:{cnonce}:auth:{ha2}")
+    else:
+        resp = h(f"{ha1}:{nonce}:{ha2}")
+
+    header = (f'Digest username="{user}", realm="{realm}", nonce="{nonce}", '
+              f'uri="{uri}", response="{resp}"')
+    if "algorithm" in params:
+        header += f", algorithm={algorithm}"
+    if qops:
+        header += f', qop=auth, nc={nc_str}, cnonce="{cnonce}"'
+    if "opaque" in params:
+        header += f', opaque="{params["opaque"]}"'
+    return header
 
 
 def _describe(sock: socket.socket, uri: str, cseq: int, auth: str):
@@ -112,8 +162,11 @@ def diagnose(url: str, timeout: float = 4.0) -> str:
             if code == 401 and user:
                 challenge = headers.get("www-authenticate", "")
                 if challenge:
-                    code, headers = _describe(
-                        sock, uri, 2, _auth_header(challenge, user, password, "DESCRIBE", uri))
+                    auth = _auth_header(challenge, user, password, "DESCRIBE", uri)
+                    if auth is None:
+                        # Tekshira olmaymiz — FFmpeg o'zi urinib ko'rsin (bloklamaymiz)
+                        return "Kamera noma'lum autentifikatsiya usulini so'rayapti"
+                    code, headers = _describe(sock, uri, 2, auth)
     except socket.gaierror:
         return f"Manzil topilmadi: {host}"
     except ConnectionRefusedError:

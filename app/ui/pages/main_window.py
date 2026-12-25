@@ -25,6 +25,7 @@ from app.ui.widgets.frameless import (
     GLYPH_CLOSE, GLYPH_MAX, GLYPH_MIN, GLYPH_RESTORE, EdgeResizer,
 )
 from app.config.settings_manager import ConfigManager
+from app.bootstrap import supervisor
 from app.bootstrap.startup_checks import run_startup_checks
 from app.infrastructure.persistence.sqlite_db import ViolationsDB
 from app.ui.controllers.camera_runtime_controller import CameraRuntimeController
@@ -91,7 +92,21 @@ class MainWindow(QMainWindow):
         self._setup_shortcuts()
         self._startup_checks = run_startup_checks(self.cfg, self.db)
         failed_checks = [check for check in self._startup_checks if not check.ok]
-        self._cam_err_toasts: dict[int, tuple[str, float]] = {}
+        # Kamera xato toastlari: har kamera uzilishida bir marta (sabab o'zgarmasa
+        # qayta urinishlarda takrorlanmaydi), bir vaqtda kelganlari bitta toastga.
+        #  - kamera uzilishida faqat BIR marta (sabab o'zgarsa ham, qayta urinishlarda ham)
+        #  - kamera kamida _CAM_STABLE_S soniya barqaror ishlagandan keyingina
+        #    keyingi uzilish yana xabar qilinadi (ulanib-uzilib turgan kamera bezor qilmaydi)
+        #  - umumiy cheklov: _ERR_TOAST_GAP_S ichida eng ko'pi bitta toast; oraliqda
+        #    kelganlari keyingi toastga qo'shiladi
+        self._cam_err_toasts: set[int] = set()
+        self._cam_ok_since: dict[int, float] = {}
+        self._pending_err_toasts: dict[int, tuple[str, str]] = {}
+        self._last_err_toast_at = float("-inf")
+        self._err_toast_timer = QTimer(self)
+        self._err_toast_timer.setSingleShot(True)
+        self._err_toast_timer.setInterval(2000)
+        self._err_toast_timer.timeout.connect(self._flush_error_toasts)
         self._applied_search: dict[int, str] = {}
         if getattr(self.db, "recovered_from_corruption", False):
             msg = (f"Ma'lumotlar bazasi buzilgan edi va qayta yaratildi: {Path(str(self.db.db_path)).name}."
@@ -389,6 +404,7 @@ class MainWindow(QMainWindow):
         r = self._runtime
         r.frame_ready.connect(self._on_frame)
         r.violation_detected.connect(self._on_violation)
+        r.evidence_updated.connect(self._on_evidence)
         r.face_recognized.connect(self._on_face_recognized)
         r.stats_updated.connect(self._on_stats)
         r.status_changed.connect(self._on_status)
@@ -398,6 +414,16 @@ class MainWindow(QMainWindow):
         r.cleanup_status.connect(self._on_cleanup_status)
         r.all_started.connect(self._on_all_started)
         r.pause_changed.connect(self._on_pause_changed)
+        r.system_warning.connect(lambda text: show_toast(self, text, "warning", 15000))
+        r.relaunch_needed.connect(self._relaunch)
+
+    def _relaunch(self, _reason: str):
+        """AI o'zi tiklanmadi: jarayonni yopamiz, kuzatuvchi uni qaytadan ochadi."""
+        if not supervisor.is_child():
+            self._runtime.restart_all()
+            return
+        self._runtime.stop_all_blocking()
+        QApplication.exit(supervisor.EXIT_RESTART)
 
     def _set_sb_status(self, text: str):
         self._sb_status.setText(text)
@@ -507,6 +533,12 @@ class MainWindow(QMainWindow):
         if today is not None:
             self._sb_today.setText(f"Bugun: {today} buzilish")
 
+    def _on_evidence(self, data: dict):
+        """Hodisadagi odam yaqinlashdi — ochiq sahifalarda rasmi yangilanadi."""
+        self._dashboard.on_evidence(data)
+        if self._violations is not None:
+            self._violations.on_evidence(data)
+
     def _on_face_recognized(self, cam_id: int, data: dict):
         crop_frame = data.get("crop_frame")
         if crop_frame is not None and hasattr(crop_frame, "size") and crop_frame.size > 0:
@@ -527,6 +559,15 @@ class MainWindow(QMainWindow):
             self._dashboard.on_face_recognized(data)
 
     def _on_stats(self, cam_id: int, stats: dict):
+        if stats.get("connected"):
+            self._pending_err_toasts.pop(cam_id, None)
+            now = time.monotonic()
+            since = self._cam_ok_since.setdefault(cam_id, now)
+            if now - since >= self._CAM_STABLE_S:
+                # Barqaror ishlayapti — keyingi uzilishda yana bir marta xabar beramiz
+                self._cam_err_toasts.discard(cam_id)
+        else:
+            self._cam_ok_since.pop(cam_id, None)
         # Cache (latest_stats / persons_per_cam) controllerda yangilanadi;
         # bu yerda faqat ko'rinib turgan sahifani yangilaymiz.
         page = self._stack.currentIndex()
@@ -557,16 +598,49 @@ class MainWindow(QMainWindow):
         cam  = self.cfg.get_camera_by_id(cam_id)
         name = cam.get("name", f"Cam{cam_id}") if cam else f"Cam{cam_id}"
         self._sb_status.setText(f"[{name}] XATOLIK: {msg[:50]}")
-        last = self._cam_err_toasts.get(cam_id)
-        now = time.monotonic()
-        if last is None or last[0] != msg or now - last[1] > 60:
-            self._cam_err_toasts[cam_id] = (msg, now)
-            show_toast(self, f"[{name}] {msg[:160]}", "error")
+        # Toast: shu uzilish uchun hali xabar berilmagan bo'lsa (qayta urinishlar,
+        # "Qayta urinish N s dan keyin" va sabab o'zgarishi takror toast chiqarmaydi)
+        self._cam_ok_since.pop(cam_id, None)
+        reason = msg.splitlines()[0].strip() if msg else ""
+        if reason and cam_id not in self._cam_err_toasts:
+            self._cam_err_toasts.add(cam_id)
+            self._pending_err_toasts[cam_id] = (name, reason)
+            self._schedule_error_toast()
         page = self._stack.currentIndex()
         if page == self.PAGE_DASHBOARD:
             self._dashboard.on_error(cam_id, msg)
         elif page == self.PAGE_CAMERAS:
             self._cameras.on_error(cam_id, msg)
+
+    _CAM_STABLE_S = 60.0      # shuncha ishlagach kamera "tiklangan" hisoblanadi
+    _ERR_TOAST_GAP_S = 120.0  # kamera xato toastlari orasidagi eng kam vaqt
+
+    def _schedule_error_toast(self):
+        if self._err_toast_timer.isActive():
+            return
+        wait_s = max(2.0, self._last_err_toast_at + self._ERR_TOAST_GAP_S - time.monotonic())
+        self._err_toast_timer.start(int(wait_s * 1000))
+
+    def _flush_error_toasts(self):
+        pending = self._pending_err_toasts
+        self._pending_err_toasts = {}
+        if not pending:
+            return
+        self._last_err_toast_at = time.monotonic()
+        if len(pending) == 1:
+            name, reason = next(iter(pending.values()))
+            show_toast(self, f"[{name}] {reason[:160]}", "error")
+            return
+        by_reason: dict[str, list[str]] = {}
+        for name, reason in pending.values():
+            by_reason.setdefault(reason, []).append(name)
+        lines = [f"{len(pending)} ta kameraga ulanib bo'lmadi:"]
+        for reason, names in list(by_reason.items())[:3]:
+            shown = ", ".join(names[:4]) + (f" va yana {len(names) - 4} ta" if len(names) > 4 else "")
+            lines.append(f"• {shown} — {reason[:110]}")
+        if len(by_reason) > 3:
+            lines.append(f"• yana {len(by_reason) - 3} xil xato — Kameralar sahifasida")
+        show_toast(self, "\n".join(lines), "error", 8000)
 
     def _on_model_loaded(self, cam_id: int):
         page = self._stack.currentIndex()
@@ -753,6 +827,11 @@ class MainWindow(QMainWindow):
             self._navbar.update_window_state(self.isMaximized() or self.isFullScreen())
 
     def closeEvent(self, event):
+        if QApplication.instance().isSavingSession():
+            # Windows o'chyapti/qayta yonyapti — savol berib to'sib qo'ymaymiz
+            self._runtime.stop_all_blocking(3000)
+            event.accept()
+            return
         cam_count = self._runtime.worker_count
         reply = AppMessageBox.question(
             self, "Dasturdan chiqish",

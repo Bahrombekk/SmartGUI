@@ -24,6 +24,8 @@ MODEL_PRESETS = (
     # v4 — standart: asl data qayta augment (uzoqlashtirish mozaikasi) bilan o'qitilgan;
     # kesishma kameralarida kichik/uzoq odamlarni v2 dan ~1.5 baravar ko'p topadi
     ("v4", r"app\models\helmet_v4.pt", "Tavsiya etiladi · kichik va uzoq odamlarni yaxshi topadi"),
+    # v5 — YOLO26m, 1280 px da o'qitilgan (o'lcham PRESET_IMGSZ orqali birga tanlanadi)
+    ("v5", r"app\models\helmet_v5.pt", "Eng aniq, og‘irroq · 1280"),
     ("YOLO26s", r"app\models\helmet_yolo26s.pt", "Aniqroq · 9.5M parametr"),
     ("YOLO26n", r"app\models\helmet_yolo26n.pt", "Yengil va tez · 2.4M parametr"),
     ("v3", r"app\models\helmet_v3.pt", "Odamni yaxshiroq topadi · kesishma kameralari uchun"),
@@ -32,6 +34,9 @@ MODEL_PRESETS = (
     ("Sarbon yengil", r"app\models\sarbon_safezone_light.pt", "Sarbon detektori · 8.7M parametr · 1024"),
 )
 DEFAULT_MODEL_PATH = MODEL_PRESETS[0][1]
+# Muayyan kirish o'lchamini talab qiladigan modellar; qolganlari — foydalanuvchi sozlamasi
+PRESET_IMGSZ = {r"app\models\helmet_v5.pt": 1280}
+DEFAULT_IMGSZ = 1024
 _LEGACY_MODEL_PATH = "app/models/best.pt"
 
 
@@ -88,7 +93,7 @@ DEFAULT_SETTINGS = {
     "ai_model_enabled": False,
     "model_path": DEFAULT_MODEL_PATH,
     "confidence": 0.25,
-    "yolo_imgsz": 1024,
+    "yolo_imgsz": DEFAULT_IMGSZ,
     "person_class_id": 0,
     "use_gpu": True,
     "half_precision": False,
@@ -103,6 +108,13 @@ DEFAULT_SETTINGS = {
     "violation_cooldown": 10,
     "helmet_class_ids": [1],
     "no_helmet_class_ids": [2],
+
+    # Taqiqlangan vaqt: shu oraliqda odamning o'zi hodisa (boshlanish > tugash — tundan o'tadi)
+    "after_hours_enabled": False,
+    "after_hours_start": "22:00",
+    "after_hours_end": "05:00",
+    "after_hours_repeat_min": 5,       # bitta kameradan xabarlar orasidagi eng kam vaqt
+    "after_hours_off_cameras": [],     # nazorat ishlamaydigan kamera id lari
 
     # Telegram
     "telegram_enabled": False,

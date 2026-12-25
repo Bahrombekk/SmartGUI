@@ -6,6 +6,7 @@ ham chiqadi — shuning uchun barcha xato matnlari `redact_token()` dan o'tadi
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -47,6 +48,7 @@ class TelegramNotifier:
         self.token = token
         self.chat_ids = [str(c) for c in chat_ids if c]
         self.timeout = float(timeout)
+        self.message_ids: dict[str, int] = {}    # chat_id → yuborilgan xabar (keyin tahrirlash uchun)
 
     def _redact(self, text) -> str:
         return redact_token(text, self.token)
@@ -102,6 +104,24 @@ class TelegramNotifier:
             )
         return self._send_each(post, skip_chat_ids, on_delivered)
 
+    def edit_photo(self, image_bytes: bytes, caption: str, message_ids: dict, *,
+                   skip_chat_ids: Iterable[str] = (),
+                   on_delivered: Callable[[str], None] | None = None) -> list[str]:
+        """Yuborilgan xabar rasmini almashtiradi — yangi xabar ham, ovoz ham chiqmaydi."""
+        ids = {str(k): v for k, v in message_ids.items()}
+        media = {"type": "photo", "media": "attach://photo", "caption": caption}
+
+        def post(requests, url_base, chat_id):
+            return requests.post(
+                f"{url_base}/editMessageMedia",
+                data={"chat_id": chat_id, "message_id": ids[chat_id],
+                      "media": json.dumps(media, ensure_ascii=False)},
+                files={"photo": ("v.jpg", image_bytes, "image/jpeg")},
+                timeout=self.timeout,
+            )
+        skip = {str(c) for c in skip_chat_ids} | {c for c in self.chat_ids if c not in ids}
+        return self._send_each(post, skip, on_delivered)
+
     def send_message(self, text: str, *, skip_chat_ids: Iterable[str] = (),
                      on_delivered: Callable[[str], None] | None = None) -> list[str]:
         """Rasmsiz matnli xabar (rasm saqlanmagan buzilishlar uchun)."""
@@ -139,6 +159,10 @@ class TelegramNotifier:
                     all_permanent = False
                 continue
             delivered.append(chat_id)
+            try:
+                self.message_ids[chat_id] = int(resp.json()["result"]["message_id"])
+            except Exception:
+                pass    # xabar yetgan; faqat keyin rasmini almashtirib bo'lmaydi
             if on_delivered is not None:
                 on_delivered(chat_id)
         if errors:

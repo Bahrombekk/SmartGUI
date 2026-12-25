@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (QApplication, QComboBox, QWidget, QFrame, QHBoxLayo
 from app.application.services.faceid_service import (
     photos_with_face, store_employee_photos, user_photo_paths,
 )
+from app.domain.violation_types import short_label
 from app.ui import fz
 from app.ui.async_task import run_async
 from app.ui.widgets.toast import persist_config, show_toast
@@ -201,7 +202,8 @@ class _Stat(QFrame):
 
 
 class _Slot(QWidget):
-    clicked = pyqtSignal()
+    clicked = pyqtSignal()      # bo'sh joy — rasm qo'shish
+    opened = pyqtSignal()       # yuklangan namuna — katta ko'rish
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -212,12 +214,16 @@ class _Slot(QWidget):
 
     def set_state(self, pm: QPixmap | None, filled: bool, add: bool):
         self._pm, self._filled, self._add = pm, filled, add
-        self.setCursor(Qt.CursorShape.PointingHandCursor if add else Qt.CursorShape.ArrowCursor)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if add or pm is not None else Qt.CursorShape.ArrowCursor)
         self.update()
 
     def mousePressEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
         if self._add:
             self.clicked.emit()
+        elif self._pm is not None:
+            self.opened.emit()
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -252,9 +258,13 @@ class _Slot(QWidget):
 
 
 class _ViolRow(QWidget):
+    clicked = pyqtSignal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(38)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Katta ochish")
         self._pm: QPixmap | None = None
         self.t = fz.label("", 13, 600, fz.TEXT, parent=self)
         self.t.move(76, 0)
@@ -275,6 +285,10 @@ class _ViolRow(QWidget):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self.tm.setGeometry(self.width() - 60, 10, 60, 16)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -311,10 +325,16 @@ class _Profile(QFrame):
         self.slots = [_Slot(self) for _ in range(5)]
         for s in self.slots:
             s.clicked.connect(lambda: self._uid is not None and self.add_photos.emit(self._uid))
+        for i, s in enumerate(self.slots):
+            s.opened.connect(lambda i=i: self._open_photo(i))
         self.s_viol = fz.label("So‘nggi buzilishlar", 13, 600, fz.TEXT, parent=self)
         self.v_div = fz.hline()
         self.v_div.setParent(self)
         self.vrows = [_ViolRow(self) for _ in range(3)]
+        for i, r in enumerate(self.vrows):
+            r.clicked.connect(lambda i=i: self._open_event(i))
+        self._viols: list[dict] = []
+        self._photo_paths: list[str] = []
         self.vdivs = [fz.hline() for _ in range(3)]
         for d in self.vdivs:
             d.setParent(self)
@@ -330,6 +350,18 @@ class _Profile(QFrame):
     def _all(self):
         return [self.av, self.name, self.meta, self.s_face, self.s_hint, self.s_viol, self.v_div, self.s_zone,
                 self.zone, self.b_edit, self.v_empty] + self.stats + self.slots + self.vrows + self.vdivs
+
+    def _open_event(self, i: int):
+        """So'nggi buzilish — to'liq kamera kadri va yaqin kadr katta oynada."""
+        from app.ui.widgets.image_viewer import ImageViewer, event_page
+        if i < len(self._viols):
+            ImageViewer([event_page(v) for v in self._viols], i, self).exec()
+
+    def _open_photo(self, i: int):
+        from app.ui.widgets.image_viewer import ImageViewer, photo_page
+        if i < len(self._photo_paths):
+            ImageViewer([photo_page(p, f"{self.name.text()} · {k + 1}-namuna")
+                         for k, p in enumerate(self._photo_paths)], i, self).exec()
 
     def show_empty(self):
         self._uid = None
@@ -351,6 +383,7 @@ class _Profile(QFrame):
         self.stats[0].set_value(str(len(month)), fz.RED if month else fz.TEXT)
         self.stats[1].set_value(compliance)
         self.stats[2].set_value(u.get("shift") or "—")
+        self._viols, self._photo_paths = list(viols), list(photos[:5])
         n = len(photos)
         self.s_hint.setText(f"Kamida 3 ta, turli burchakdan · {min(n, 5)}/5 yuklangan")
         for i, s in enumerate(self.slots):
@@ -370,7 +403,7 @@ class _Profile(QFrame):
                 tm = d.strftime("%H:%M") if d.date() == today else d.strftime("%d.%m")
                 conf = v.get("confidence")
                 r.set_data(v.get("camera_name") or "Kamera",
-                           "Shlem yo‘q" + (f" · {float(conf):.2f}" if conf is not None else ""), tm, load_pm(v))
+                           short_label(v) + (f" · {float(conf):.2f}" if conf is not None else ""), tm, load_pm(v))
                 r.show()
                 self.vdivs[i].show()
             else:
@@ -823,7 +856,7 @@ class UsersPage(QWidget):
             self._load_profile(u, self._status(u))
 
     def _load_pm(self, v: dict):
-        for key in ("crop_path", "full_path"):
+        for key in ("face_path", "crop_path", "full_path"):
             p = v.get(key)
             if p:
                 pp = Path(p) if Path(p).is_absolute() else Path.cwd() / p

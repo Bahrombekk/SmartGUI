@@ -41,5 +41,5 @@ if errorlevel 1 (
 )
 
 echo.
-echo  [*] Tayyor: installer\Output\SafeZone-Setup-1.1.0.exe
+echo  [*] Tayyor: installer\Output\SafeZone-Setup-1.2.0.exe
 pause

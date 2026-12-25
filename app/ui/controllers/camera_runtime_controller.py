@@ -18,7 +18,8 @@ from typing import Callable
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from app.config.settings_manager import CameraConfigProxy
-from app.workers.camera_service import svc_destroy
+from app.shared.winsys import DISK_WARN_GB, free_gb
+from app.workers.camera_service import svc_destroy, svc_healthy
 from app.workers.cleanup_worker import CleanupWorker
 from app.workers.detection_worker import DetectionWorker
 from app.workers.notification_worker import NotificationWorker
@@ -27,6 +28,15 @@ _log = logging.getLogger(__name__)
 
 # Tozalash har kuni bir marta (startdagidan tashqari)
 _CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000
+
+# Eski worker shu vaqt ichida to'xtamasa ham kamera baribir qayta ochiladi
+# (eski worker odatda RTSP ochishda osilib qolgan — kadr ishlamaydi).
+_RESTART_FALLBACK_MS = 15000
+
+_HEALTH_MS = 30_000            # AI va disk holati shu oraliqda tekshiriladi
+_CRASH_RESTART_MS = 10_000     # kutilmagan xatodan keyin kamera shuncha kutib qayta ochiladi
+_AI_RESTART_GAP_S = 900.0      # shu vaqt ichida ikkinchi marta buzilsa — butun dastur qayta ochiladi
+_DISK_WARN_GAP_S = 86400.0     # disk ogohlantirishi kuniga bir marta
 
 # Yopilishda vaqtida to'xtamagan threadlar — havola shu yerda qoladi.
 _ORPHAN_THREADS: list = []
@@ -49,6 +59,7 @@ class CameraRuntimeController(QObject):
 
     frame_ready = pyqtSignal(int, object)
     violation_detected = pyqtSignal(dict)
+    evidence_updated = pyqtSignal(dict)
     face_recognized = pyqtSignal(int, dict)
     stats_updated = pyqtSignal(int, dict)
     status_changed = pyqtSignal(int, str)
@@ -58,6 +69,11 @@ class CameraRuntimeController(QObject):
     cleanup_status = pyqtSignal(str)
     pause_changed = pyqtSignal(bool)
     all_started = pyqtSignal()
+    system_warning = pyqtSignal(str)
+    relaunch_needed = pyqtSignal(str)
+    # Ichki: to'xtatilgan eski worker tugadi (worker thread'idan emit qilinadi,
+    # GUI thread'dagi slotga queued yetkaziladi).
+    _old_worker_finished = pyqtSignal(int)
 
     def __init__(self, config_manager, db, parent=None):
         super().__init__(parent)
@@ -71,6 +87,11 @@ class CameraRuntimeController(QObject):
         self._cleanup_timer = QTimer(self)
         self._cleanup_timer.setInterval(_CLEANUP_INTERVAL_MS)
         self._cleanup_timer.timeout.connect(self.start_cleanup)
+        self._health_timer = QTimer(self)
+        self._health_timer.setInterval(_HEALTH_MS)
+        self._health_timer.timeout.connect(self._check_health)
+        self._ai_restarted_at = float("-inf")
+        self._disk_warned_at = float("-inf")
         self._cleanup_worker: CleanupWorker | None = None
         self._notification_worker: NotificationWorker | None = None
         self.persons_per_cam: dict[int, int] = {}
@@ -88,6 +109,9 @@ class CameraRuntimeController(QObject):
         self._restart_wait_cycles = 0
         self._service_stop_done: threading.Event | None = None
         self._rebuild_pages_cb: Callable[[], None] | None = None
+        # Bitta kamera restart'i: eski worker tugashini kutayotgan cam_id -> kechikish
+        self._pending_restarts: dict[int, int] = {}
+        self._old_worker_finished.connect(self._on_old_worker_finished)
 
     @property
     def worker_count(self) -> int:
@@ -110,14 +134,26 @@ class CameraRuntimeController(QObject):
 
         proxy = CameraConfigProxy(self.cfg, cam)
         worker = DetectionWorker(proxy, self.db)
-        worker.frame_ready.connect(lambda frame, cid=cam_id: self.frame_ready.emit(cid, frame))
+        # Kadr/holat signallari faqat joriy worker'dan o'tadi: to'xtatilayotgan
+        # eski worker (restart paytida) UI'ga eskirgan holat yubormasin.
+        # Buzilishlar esa haqiqatan saqlangan — ular doim uzatiladi.
+        cur = self._is_current
+        worker.frame_ready.connect(
+            lambda frame, cid=cam_id, w=worker: cur(cid, w) and self.frame_ready.emit(cid, frame))
         worker.violation_detected.connect(self.violation_detected.emit)
-        worker.face_recognized.connect(lambda data, cid=cam_id: self.face_recognized.emit(cid, data))
-        worker.stats_updated.connect(lambda stats, cid=cam_id: self._on_stats(cid, stats))
-        worker.status_changed.connect(lambda text, cid=cam_id: self._on_status(cid, text))
-        worker.error_occurred.connect(lambda msg, cid=cam_id: self._on_error(cid, msg))
-        worker.model_loaded.connect(lambda cid=cam_id: self._on_model_loaded(cid))
+        worker.evidence_updated.connect(self.evidence_updated.emit)
+        worker.face_recognized.connect(
+            lambda data, cid=cam_id, w=worker: cur(cid, w) and self.face_recognized.emit(cid, data))
+        worker.stats_updated.connect(
+            lambda stats, cid=cam_id, w=worker: cur(cid, w) and self._on_stats(cid, stats))
+        worker.status_changed.connect(
+            lambda text, cid=cam_id, w=worker: cur(cid, w) and self._on_status(cid, text))
+        worker.error_occurred.connect(
+            lambda msg, cid=cam_id, w=worker: cur(cid, w) and self._on_error(cid, msg))
+        worker.model_loaded.connect(
+            lambda cid=cam_id, w=worker: cur(cid, w) and self._on_model_loaded(cid))
         worker.finished.connect(lambda w=worker: self._forget_stopping_worker(w))
+        worker.finished.connect(lambda cid=cam_id, w=worker: self._on_worker_finished(cid, w))
 
         worker.set_emit_frames(self._emit_frames)
         self._apply_display_width(cam_id, worker)
@@ -138,6 +174,7 @@ class CameraRuntimeController(QObject):
 
         for cam in cameras:
             self.start_camera(cam)
+        self._health_timer.start()
         self.pause_changed.emit(False)
         self.all_started.emit()
         return True
@@ -153,6 +190,9 @@ class CameraRuntimeController(QObject):
         qoladi (aks holda "QThread: Destroyed while thread is still running").
         """
         self._cleanup_timer.stop()
+        self._health_timer.stop()
+        self._pending_restarts.clear()   # yopilishda kutilayotgan restartlar bekor
+        self._restart_in_progress = True  # kechikkan timerlar kamera ochmasin
         running = [w for w in self._workers.values() if w and w.isRunning()]
         for worker in running:
             worker.request_stop()
@@ -280,20 +320,93 @@ class CameraRuntimeController(QObject):
         return self.restart_camera(cam_id)
 
     def restart_camera(self, cam_id: int, after_ms: int = 250) -> bool:
-        worker = self._workers.pop(cam_id, None)
-        if worker and worker.isRunning():
-            worker.stop()
-            if worker.isRunning() and worker not in self._stopping_workers:
-                self._stopping_workers.append(worker)
+        """Bitta kamerani GUI'ni bloklamasdan qayta ishga tushiradi.
+
+        Eski worker'ga faqat to'xtash so'rovi yuboriladi; yangisi eski worker
+        haqiqatan tugagandan keyin yaratiladi — bitta kamera uchun ikki worker
+        parallel ishlab, buzilishlarni takror yozmasligi uchun."""
+        cam_id = int(cam_id)
+        old = self._workers.pop(cam_id, None)
+        old_running = bool(old and old.isRunning())
+        if old_running:
+            old.request_stop()
+            self._park([old])
 
         cam = self.cfg.get_camera_by_id(cam_id)
         if not cam or not cam.get("enabled", True):
+            self._pending_restarts.pop(cam_id, None)
             self.runtime_status.emit(f"Kamera {cam_id:02d}: faol emas")
             return False
 
         self.runtime_status.emit(f"Kamera {cam_id:02d}: qayta ulanmoqda...")
-        QTimer.singleShot(after_ms, lambda c=cam: self.start_camera(c))
+        if not old_running:
+            QTimer.singleShot(after_ms, lambda c=cam_id: self._start_camera_if_idle(c))
+            return True
+
+        if cam_id not in self._pending_restarts:
+            old.finished.connect(lambda c=cam_id: self._old_worker_finished.emit(c))
+        self._pending_restarts[cam_id] = after_ms
+        QTimer.singleShot(_RESTART_FALLBACK_MS,
+                          lambda c=cam_id: self._on_old_worker_finished(c, fallback=True))
         return True
+
+    def _on_old_worker_finished(self, cam_id: int, fallback: bool = False) -> None:
+        after_ms = self._pending_restarts.pop(cam_id, None)
+        if after_ms is None:
+            return  # allaqachon ishga tushirilgan (yoki bekor qilingan)
+        if fallback:
+            _log.warning("Kamera %s: eski worker %s ms ichida to'xtamadi, yangisi ochilmoqda",
+                         cam_id, _RESTART_FALLBACK_MS)
+        QTimer.singleShot(after_ms, lambda c=cam_id: self._start_camera_if_idle(c))
+
+    def _start_camera_if_idle(self, cam_id: int) -> None:
+        """Kamera sozlamasini yangidan o'qib, hali worker bo'lmasa ishga tushiradi."""
+        if self._restart_in_progress:
+            return  # restart_all hammasini o'zi ishga tushiradi
+        cam = self.cfg.get_camera_by_id(cam_id)
+        if cam and cam.get("enabled", True):
+            self.start_camera(cam)
+
+    # ── O'zini tiklash ───────────────────────────────────────────────────────
+
+    def _on_worker_finished(self, cam_id: int, worker) -> None:
+        """Kutilmagan xato bilan tugagan kamera o'zi qayta ochiladi."""
+        if not getattr(worker, "crashed", False) or not self._is_current(cam_id, worker):
+            return
+        _log.warning("Kamera %s kutilmaganda to'xtadi — qayta ochiladi", cam_id)
+
+        def reopen():
+            if not self._is_current(cam_id, worker) or worker.isRunning():
+                return      # bu orada qo'lda qayta ochilgan
+            paused = worker.is_paused()
+            self._start_camera_if_idle(cam_id)
+            new = self._workers.get(cam_id)
+            if paused and new is not None and new is not worker:
+                new.pause()
+        QTimer.singleShot(_CRASH_RESTART_MS, reopen)
+
+    def _check_health(self) -> None:
+        now = time.monotonic()
+        if now - self._disk_warned_at >= _DISK_WARN_GAP_S:
+            free = free_gb(self.cfg.violations_dir)
+            if free is not None and free < DISK_WARN_GB:
+                self._disk_warned_at = now
+                _log.warning("Diskda %.1f GB joy qoldi", free)
+                self.system_warning.emit(
+                    f"Diskda {free:.1f} GB joy qoldi. Sozlamalarda eski rasmlarni tozalashni yoqing")
+        if self._restart_in_progress or svc_healthy():
+            return
+        if now - self._ai_restarted_at < _AI_RESTART_GAP_S:
+            _log.error("AI qayta ishga tushirish yordam bermadi — dastur qayta ochilishi kerak")
+            self._ai_restarted_at = now
+            self.relaunch_needed.emit("AI tiklanmadi")
+            return
+        self._ai_restarted_at = now
+        _log.error("AI to'xtab qoldi — qayta ishga tushirilmoqda")
+        self.restart_all()
+
+    def _is_current(self, cam_id: int, worker) -> bool:
+        return self._workers.get(cam_id) is worker
 
     # ── Cleanup ───────────────────────────────────────────────────────────────
 

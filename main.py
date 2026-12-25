@@ -44,6 +44,14 @@ from app.shared.paths import DATA_DIR, resource_path
 BASE_DIR = DATA_DIR
 os.chdir(BASE_DIR)
 
+# ── Kuzatuvchi: ilova bola jarayonda ishlaydi, qulasa/qotsa qayta ochiladi ──
+from app.bootstrap import supervisor
+
+if __name__ == "__main__" and not supervisor.is_child():
+    import multiprocessing
+    multiprocessing.freeze_support()
+    sys.exit(supervisor.supervise(supervisor.command(), DATA_DIR))
+
 # ── torch va ultralytics AVVAL import — PyQt6 dan oldin ──────────────────
 # Windows da Qt DLL'lari CUDA DLL yuklashiga to'sqinlik qiladi.
 # Shuning uchun torch PyQt6 dan OLDIN import qilinishi shart.
@@ -122,6 +130,16 @@ def _excepthook(exc_type, exc, tb):
 
 
 sys.excepthook = _excepthook
+
+# C++/drayver darajasidagi qulash (Python xatosi emas) — sababi shu faylda qoladi
+try:
+    import faulthandler
+    _native = _log_dir / "native_crash.log"
+    _native_f = open(_native, "w" if _native.exists() and _native.stat().st_size > 1_000_000 else "a",
+                     encoding="utf-8")
+    faulthandler.enable(_native_f)
+except Exception as _e:
+    _log.warning("faulthandler yoqilmadi: %s", _e)
 
 
 # ── Splash Screen ─────────────────────────────────────────────────────────
@@ -303,7 +321,15 @@ def main():
                 f"Batafsil: {log_path}\n\n"
                 "Sozlamalarni tekshiring va qayta urinib ko'ring."
             )
-            sys.exit(1)
+            app.exit(supervisor.EXIT_NO_RESTART)
+
+    # Kuzatuvchi oyna tirikligini shu belgi orqali biladi (qotsa — yangilanmaydi)
+    hb = supervisor.heartbeat_path(BASE_DIR)
+    beat_timer = QTimer()
+    beat_timer.timeout.connect(lambda: supervisor.beat(hb))
+    beat_timer.start(5000)
+    from app.shared.winsys import keep_awake
+    keep_awake()
 
     QTimer.singleShot(800, _open_main)
 

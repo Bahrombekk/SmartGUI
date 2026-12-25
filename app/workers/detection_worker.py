@@ -20,6 +20,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from app.application.services.detection_analysis import PersonDetectionAnalyzer
 from app.application.services.faceid_service import FaceIdService, TrackIdentity
 from app.application.services.violation_runtime import ViolationRuntime
+from app.domain.violation_types import NO_HELMET, is_after_hours
 from app.domain.policies import AccessPolicy
 from app.infrastructure.persistence.sqlite_db import ViolationsDB
 from app.infrastructure.camera.cv2_rtsp_reader import CV2RTSPReader
@@ -56,6 +57,7 @@ class DetectionWorker(QThread):
 
     frame_ready        = pyqtSignal(object)
     violation_detected = pyqtSignal(dict)
+    evidence_updated   = pyqtSignal(dict)   # hodisaga yaqinroq yuz kadri qo'shildi
     stats_updated      = pyqtSignal(dict)
     status_changed     = pyqtSignal(str)
     error_occurred     = pyqtSignal(str)
@@ -72,6 +74,7 @@ class DetectionWorker(QThread):
             self.cfg,
             self.db,
             emit_payload=self.violation_detected.emit,
+            emit_evidence=self.evidence_updated.emit,
             emit_error=self.error_occurred.emit,
         )
 
@@ -148,6 +151,8 @@ class DetectionWorker(QThread):
         # model_loaded signali _register_with_service() ichida emit qilinadi
         return True
 
+    AI_RETRY_S = 60
+
     def _register_with_service(self):
         """
         Background thread'da ishlaydi — video display ni bloklamaydi.
@@ -163,7 +168,13 @@ class DetectionWorker(QThread):
             _log.error("Kamera %s: %s", self._cam_id, error)
             self.error_occurred.emit(f"{error}\nVideo AI tahlilisiz ko'rsatilmoqda.")
             self.status_changed.emit("Video rejim (AI xato)")
-            return
+            # Vaqtinchalik sabab (video karta bandligi) o'tib ketgach AI o'zi yoqilsin
+            while error:
+                for _ in range(self.AI_RETRY_S):
+                    time.sleep(1)
+                    if not self._running or reader is not self._reader or self._svc.stopped:
+                        return
+                error = self._svc.retry()
         self.model_loaded.emit()
         self.status_changed.emit("AI tayyor")
 
@@ -221,9 +232,11 @@ class DetectionWorker(QThread):
             return
         tid = person.get("track_id", -1)
         known = self._track_ident.identity(tid)
+        best = self._violation_runtime.best_shot
         if known is not None:
             self._apply_identity(person, known)
-            return
+            if not best.tracking(tid):
+                return      # xodim ma'lum; hodisasi bo'lsa yaxshiroq kadr izlash davom etadi
         now = time.perf_counter()
         if not force and (now - self._face_last_recog.get(tid, 0) < self.FACE_SAMPLE_INTERVAL
                           or now - self._face_last_any < self.FACE_CAMERA_INTERVAL):
@@ -238,6 +251,9 @@ class DetectionWorker(QThread):
         sample = self.faceid_service.analyze(crop)
         if sample is None:
             return  # yuz topilmadi, juda kichik yoki burilgan
+        best.offer(tid, frame, person.get("box", person.get("bbox_xyxy", [])), sample)
+        if known is not None:
+            return
         identity = self._track_ident.add(tid, sample)
         if identity is None:
             return  # hali yetarli kadr yo'q
@@ -249,12 +265,7 @@ class DetectionWorker(QThread):
         emp_id = identity.employee_id if matched else None
         if matched:
             self._apply_identity(person, identity)
-            try:
-                self.db.update_violation_identity(
-                    int(tid), self.cfg.camera_name, emp_id, name, confidence,
-                    since_ts=int(time.time()) - 900)
-            except Exception as exc:
-                _log.debug("Buzilishga xodimni qo'shib bo'lmadi: %s", exc)
+            self._violation_runtime.queue_identity(int(tid), emp_id, name, confidence)
         self.face_recognized.emit({
             "track_id": tid,
             "cam_id": self._cam_id,
@@ -265,6 +276,25 @@ class DetectionWorker(QThread):
             "confidence": confidence,
             "matched": matched,
         })
+
+    def _react(self, frame: np.ndarray, persons: list[dict], seen: list[dict]) -> None:
+        """Yangi hodisalarni yozadi va yuzlarni yig'adi.
+
+        `persons` — zona ichidagilar, `seen` — kadrdagi hamma: hodisasi yozilgan odam
+        zonadan chiqib kameraga yaqinlashsa ham yuzi kuzatiladi."""
+        best = self._violation_runtime.best_shot
+        in_zone = {id(p) for p in persons}
+        for p in seen:
+            if p.get("coasting"):
+                continue
+            inside = id(p) in in_zone
+            if inside and p.get("is_new_violation", False):
+                # Avval yuz — buzilish yozuvi xodim bilan saqlansin
+                self._try_recognize_face(frame, p, force=True)
+                self._handle_violation(frame, p, p["violation_type"])
+            elif (inside and p.get("has_helmet") is False) or best.tracking(p.get("track_id", -1)):
+                self._try_recognize_face(frame, p)
+        self._violation_runtime.flush_best_shots()
 
     @staticmethod
     def _apply_identity(person: dict, identity) -> None:
@@ -289,6 +319,11 @@ class DetectionWorker(QThread):
         return PersonDetectionAnalyzer.box_overlaps(outer, inner, threshold)
 
     def _check_violations(self, persons: list[dict]) -> list[dict]:
+        if self._violation_runtime.after_hours_active():
+            return self._violation_runtime.mark_after_hours_candidates(persons)
+        self._violation_runtime.after_hours_frames.clear()
+        for p in persons:
+            p["violation_type"] = NO_HELMET
         persons = self._violation_runtime.mark_no_helmet_candidates(persons)
         self._no_helmet_frames = self._violation_runtime.no_helmet_frames
         return persons
@@ -415,6 +450,8 @@ class DetectionWorker(QThread):
         self._today_count = self._violation_runtime.today_count
 
     def _update_detection_counter(self, persons: list[dict]) -> None:
+        if self._violation_runtime.after_hours_active():
+            return      # muvofiqlik foizi faqat shlem tekshiriladigan vaqt bo'yicha
         for person in persons:
             try:
                 track_id = int(person.get("track_id"))
@@ -423,6 +460,20 @@ class DetectionWorker(QThread):
             if track_id not in self._seen_detection_tracks:
                 self._seen_detection_tracks.add(track_id)
                 self._detections_today += 1
+
+    def _persist_daily_detections(self) -> None:
+        """Kunlik deteksiya sonini saqlaydi; DB xatosi oqimni to'xtatmaydi.
+
+        "database is locked" kabi vaqtinchalik xato worker'ni o'ldirmasligi kerak —
+        qiymat keyingi urinishda (bir soniyadan so'ng) baribir qayta yoziladi."""
+        try:
+            self.db.set_daily_detections(self.cfg.camera_name, self._detections_today)
+        except Exception as exc:
+            now = time.monotonic()
+            if now - getattr(self, "_last_daily_err_log", 0.0) > 60.0:
+                self._last_daily_err_log = now
+                _log.warning("Kamera %s: kunlik statistikani saqlab bo'lmadi: %s",
+                             self.cfg.camera_name, exc)
 
     def _check_day_rollover(self, today: date | None = None) -> bool:
         """Yarim tun o'tgan bo'lsa kunlik hisoblagichlarni yangi kunga o'tkazadi.
@@ -458,6 +509,7 @@ class DetectionWorker(QThread):
             self._seen_detection_tracks &= live_ids
         for tid in [t for t in self._face_last_recog if t not in live_ids]:
             del self._face_last_recog[tid]
+        self._violation_runtime.flush_best_shots(live_ids=live_ids)
         self._violation_runtime.prune_tracks(live_ids)
 
     @staticmethod
@@ -531,12 +583,15 @@ class DetectionWorker(QThread):
 
     # ── Asosiy loop ───────────────────────────────────────────────────────
 
+    crashed = False     # kutilmagan xato bilan tugadi — boshqaruvchi qayta ochadi
+
     def run(self):
         try:
             self._run_body()
         except Exception as e:
-            _log.error("DetectionWorker (%s) kutilmagan xato: %s",
-                       self.cfg.camera_name, e)
+            self.crashed = True
+            _log.exception("DetectionWorker (%s) kutilmagan xato: %s",
+                           self.cfg.camera_name, e)
             self.error_occurred.emit(f"Kamera xatoligi: {e}")
         finally:
             self._cleanup()
@@ -719,18 +774,13 @@ class DetectionWorker(QThread):
                     self._update_detection_counter(persons)
                     # Avval zona filtri, keyin buzilish tekshiruvi: zonadan tashqarida
                     # chegaraga yetgan odam zonaga kirganda ham qayd etilsin.
+                    seen = persons
                     persons = self._filter_by_polygon(persons, frame)
                     persons = self._check_violations(persons)
                     self._last_persons = persons
 
                     violation_frame = result.raw_frame if result.raw_frame is not None else frame
-                    for p in persons:
-                        if p.get("is_new_violation", False):
-                            # Avval yuz — buzilish yozuvi xodim bilan saqlansin
-                            self._try_recognize_face(violation_frame, p, force=True)
-                            self._handle_violation(violation_frame, p, "no_helmet")
-                        elif p.get("has_helmet") is False:
-                            self._try_recognize_face(violation_frame, p)
+                    self._react(violation_frame, persons, seen)
 
                 persons = self._last_persons
 
@@ -769,7 +819,7 @@ class DetectionWorker(QThread):
                         if connected else "Qayta ulanmoqda..."
                     )
                     self._check_day_rollover()
-                    self.db.set_daily_detections(self.cfg.camera_name, self._detections_today)
+                    self._persist_daily_detections()
 
             else:
                 # ── Video-only rejim ──────────────────────────────────────
@@ -790,7 +840,7 @@ class DetectionWorker(QThread):
                         if connected else "Qayta ulanmoqda..."
                     )
                     self._check_day_rollover()
-                    self.db.set_daily_detections(self.cfg.camera_name, self._detections_today)
+                    self._persist_daily_detections()
 
     # ── Oqim sikli: tartibli AI natijalari + jitter buffer ────────────────
 
@@ -813,19 +863,12 @@ class DetectionWorker(QThread):
         self._update_detection_counter([p for p in persons if not p.get("coasting")])
         # Avval zona filtri, keyin buzilish tekshiruvi: zonadan tashqarida
         # chegaraga yetgan odam zonaga kirganda ham qayd etilsin.
+        seen = persons
         persons = self._filter_by_polygon(persons, frame)
         persons = self._check_violations(persons)
         self._last_persons = persons
         if frame is not None:
-            for p in persons:
-                if p.get("coasting"):
-                    continue
-                if p.get("is_new_violation", False):
-                    # Avval yuz — buzilish yozuvi xodim bilan saqlansin
-                    self._try_recognize_face(frame, p, force=True)
-                    self._handle_violation(frame, p, "no_helmet")
-                elif p.get("has_helmet") is False:
-                    self._try_recognize_face(frame, p)
+            self._react(frame, persons, seen)
         return persons
 
     def _persons_for(self, ts: float, hist) -> list[dict]:
@@ -889,6 +932,11 @@ class DetectionWorker(QThread):
         while self._running:
             if self._paused:
                 reader.pop_frames("display")
+                # AI natijalari ham tashlanadi: aks holda navbatda to'liq kadrli
+                # natijalar to'planib (har kamera ~400 MB) xotira o'sadi va
+                # resume'da eskirgan natijalar trackerga birdan quyiladi.
+                if has_ai and self._svc is not None:
+                    self._svc.pop_results(self._cam_id)
                 time.sleep(0.05)
                 continue
 
@@ -942,10 +990,12 @@ class DetectionWorker(QThread):
             persons = self._persons_for(due.ts, hist) if has_ai else []
             if has_ai:
                 shown_counts.append(len(persons))
+                day = [p for p in persons if not is_after_hours(p)]
                 shown_helmet = {
-                    "helmet": sum(1 for p in persons if p.get("has_helmet") is True),
-                    "no_helmet": sum(1 for p in persons if p.get("has_helmet") is False),
-                    "unknown": sum(1 for p in persons if p.get("has_helmet") is None),
+                    "helmet": sum(1 for p in day if p.get("has_helmet") is True),
+                    "no_helmet": sum(1 for p in day if p.get("has_helmet") is False),
+                    "unknown": sum(1 for p in day if p.get("has_helmet") is None),
+                    "after_hours": len(persons) - len(day),
                 }
             if self._emit_frames and self._should_emit_frame_at(due.ts):
                 frame = due.frame.copy()          # kadr AI bilan umumiy — ustiga chizmaymiz
@@ -974,7 +1024,7 @@ class DetectionWorker(QThread):
                     status = f"Ulangan | FPS: {self._fps:.1f}"
                 self.status_changed.emit(status if connected else "Qayta ulanmoqda...")
                 self._check_day_rollover()
-                self.db.set_daily_detections(self.cfg.camera_name, self._detections_today)
+                self._persist_daily_detections()
 
     def _should_emit_frame_at(self, ts: float) -> bool:
         """Ekran tezligi limiti — kadr vaqti bo'yicha (playout allaqachon tekis)."""
@@ -1011,6 +1061,7 @@ class DetectionWorker(QThread):
         self._track_statuses.clear()
         self._spatial_violations.clear()
         self._violation_runtime.set_running(False)
+        self._violation_runtime.flush_best_shots(everything=True)
         self._stop_violation_writer()
         self._violation_runtime.clear()
         self.status_changed.emit("To'xtatildi")

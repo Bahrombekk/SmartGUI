@@ -22,6 +22,7 @@ from PyQt6.QtGui import (QColor, QPainter, QPainterPath, QPen, QLinearGradient, 
                          QPageLayout, QPageSize, QPdfWriter)
 from PyQt6.QtWidgets import QWidget, QFrame, QHBoxLayout, QVBoxLayout, QFileDialog, QScrollArea
 
+from app.domain.violation_types import HELMET_STATS_SQL
 from app.ui import fz
 
 PERIODS = [("Hafta", 7, "7 kunda", "o‘tgan haftaga"), ("Oy", 30, "30 kunda", "o‘tgan oyga"),
@@ -704,7 +705,7 @@ class AnalyticsPage(QWidget):
                 conn = self.db._conn()
                 # Noto'g'ri aniqlangan (rejected) hodisalar Hodisalar sahifasida ko'rinmaydi —
                 # analitikada ham hisoblanmaydi
-                where, params = ("timestamp BETWEEN ? AND ? AND COALESCE(review_status,'new') != 'rejected'",
+                where, params = (f"timestamp BETWEEN ? AND ? AND COALESCE(review_status,'new') != 'rejected' AND {HELMET_STATS_SQL}",
                                  [_ts(d_from), _ts(d_to, True)])
                 if cam_filter is not None:
                     where += f" AND camera_name IN ({','.join('?' * len(cam_filter)) or 'NULL'})"

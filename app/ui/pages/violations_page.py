@@ -27,6 +27,8 @@ from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QImage, Q
 from PyQt6.QtWidgets import (QWidget, QFrame, QHBoxLayout, QVBoxLayout, QScrollArea, QLabel,
                              QFileDialog, QPushButton, QMenu, QDialog, QDateEdit, QGridLayout)
 
+from app.application.services.review_dataset import ReviewDataset
+from app.domain.violation_types import AFTER_HOURS, HELMET_STATS_SQL, badge, is_after_hours, short_label
 from app.ui import fz
 from app.ui.async_task import run_async
 from app.ui.widgets.frameless import FramedDialog
@@ -66,10 +68,11 @@ def _abs(path: str) -> Path | None:
 # ── fon yuklovchi (rasmlar UI thread'ni to'xtatmasin) ──────────────────────────
 
 class _ImgLoader(QObject):
-    """Rasmlarni fon thread'ida o'qiydi; ikki alohida LRU kesh:
+    """Rasmlarni fon thread'ida o'qiydi; alohida LRU kesh:
 
     * "thumb" — karta/ro'yxat o'lchamidagi kichik nusxa (ko'p, arzon);
-    * "full"  — tafsilot paneli uchun katta nusxa (kam).
+    * "full"  — tafsilot paneli uchun katta nusxa (kam);
+    * "review" — tez ko'rib chiqish oynasi uchun (yanada katta, juda kam).
 
     Karta keshi sahifa limitidan katta — yangi hodisa kelganda yoki filtr
     o'zgarganda 300 ta rasm diskdan qayta o'qilmaydi.
@@ -78,8 +81,8 @@ class _ImgLoader(QObject):
     _raw = pyqtSignal(str, QImage, str)
 
     THUMB_BOX = (320, 200)                         # karta ~245x154 (DPR 1.25 gacha)
-    FULL_W = 900
-    CAPS = {"thumb": _PAGE_LIMIT + 200, "full": 24}
+    MAX_W = {"full": 900, "review": 1600}
+    CAPS = {"thumb": _PAGE_LIMIT + 200, "full": 24, "review": 12}
 
     _inst = None
 
@@ -91,7 +94,7 @@ class _ImgLoader(QObject):
 
     def __init__(self):
         super().__init__()
-        self._caches: dict[str, OrderedDict] = {"thumb": OrderedDict(), "full": OrderedDict()}
+        self._caches: dict[str, OrderedDict] = {k: OrderedDict() for k in self.CAPS}
         self._pending: set[tuple[str, str]] = set()
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="viol-img")
         self._raw.connect(self._store)              # GUI thread'da keshga yoziladi
@@ -120,7 +123,7 @@ class _ImgLoader(QObject):
                 if box is not None:
                     s = min(1.0, max(box[0] / size.width(), box[1] / size.height()))
                 else:
-                    s = min(1.0, self.FULL_W / size.width())
+                    s = min(1.0, self.MAX_W[kind] / size.width())
                 if s < 1.0:
                     rd.setScaledSize(QSize(max(1, round(size.width() * s)), max(1, round(size.height() * s))))
             self._raw.emit(path, rd.read(), kind)
@@ -205,9 +208,9 @@ class _Card(QWidget):
         else:
             p.drawPixmap(QPointF(W / 2 - 9, img_h / 2 - 9), fz.svg_pixmap("video_off", 18, 18))
         p.fillRect(QRectF(0, img_h - 1, W, 1), QColor(fz.BORDER))
-        # SHLEM YO'Q
+        # hodisa turi
         p.setFont(fz.qfont(10.5, 700, mono=True, tracking=0.5))
-        t = "SHLEM YO‘Q"
+        t = badge(self.v)
         tw = p.fontMetrics().horizontalAdvance(t) + 14
         pill = QRectF(8, 9, tw, 20)
         p.setPen(Qt.PenStyle.NoPen)
@@ -261,9 +264,13 @@ class _ListRow(QWidget):
         self.v, self.status, self.selected = v, status, selected
         self.setFixedHeight(57)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        p = _abs(v.get("crop_path") or "") or _abs(v.get("full_path") or "")
-        self._path = str(p) if p else ""
-        self._img = _ImgLoader.get().request(self._path, "thumb") if self._path else None
+        p = _abs(v.get("face_path") or "") or _abs(v.get("crop_path") or "") or _abs(v.get("full_path") or "")
+        self.set_image(str(p) if p else "")
+
+    def set_image(self, path: str):
+        self._path = path
+        self._img = _ImgLoader.get().request(path, "thumb") if path else None
+        self.update()
 
     def on_loaded(self, path, img):
         if path == self._path:
@@ -299,7 +306,7 @@ class _ListRow(QWidget):
         tid = self.v.get("track_id")
         p.setFont(fz.qfont(12, 400))
         p.setPen(QColor(fz.RED))
-        desc = "Shlem yo‘q" + (f" · ID {int(tid):04d}" if isinstance(tid, (int, float)) and tid >= 0 else "")
+        desc = short_label(self.v) + (f" · ID {int(tid):04d}" if isinstance(tid, (int, float)) and tid >= 0 else "")
         p.drawText(QRectF(89, 29, W * 0.4, 16), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, desc)
         txt, col = STATUS.get(self.status, STATUS["new"])
         x = W * 0.55
@@ -325,12 +332,18 @@ class _ListRow(QWidget):
 class _Evidence(QWidget):
     """344x213 r8 #101A2C + 1px #1A2842; kadr cover; vaqt pill; crop bo'lsa qizil ramka + yorliq."""
 
+    clicked = pyqtSignal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._img: QImage | None = None
         self._is_crop = False
         self._time = ""
         self._label = ""
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self._img is not None:
+            self.clicked.emit()
 
     def set_data(self, img: QImage | None, is_crop: bool, time_s: str, label: str):
         self._img, self._is_crop, self._time, self._label = img, is_crop, time_s, label
@@ -357,14 +370,15 @@ class _Evidence(QWidget):
                 p.drawRect(box.adjusted(0.75, 0.75, -0.75, -0.75))
                 if self._label:
                     p.setFont(fz.qfont(10.5, 700, mono=True))
-                    tw = p.fontMetrics().horizontalAdvance(self._label) + 12
+                    text = p.fontMetrics().elidedText(self._label, Qt.TextElideMode.ElideRight, int(r.width() - 26))
+                    tw = p.fontMetrics().horizontalAdvance(text) + 12
                     pill = QRectF(min(box.left() - 8, r.width() - tw - 6), box.top() - 21, tw, 18)
                     pill.moveLeft(max(6, pill.left()))
                     p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(QColor(fz.RED_FILL))
                     p.drawRoundedRect(pill, 3, 3)
                     p.setPen(QColor("#ffffff"))
-                    p.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._label)
+                    p.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
             else:
                 _cover(p, r, img)
         else:
@@ -436,6 +450,7 @@ class _Detail(QFrame):
         self._v: dict | None = None
         self._frames: list[tuple[QImage | None, bool, str]] = []
         self._fi = 0
+        self._face = ""
         self.setObjectName("fzEvDetail")
         self.setStyleSheet(f"QFrame#fzEvDetail {{ background:{fz.CARD}; border:1px solid {fz.BORDER}; border-radius:12px; }}")
         self.title = fz.label("Hodisa tanlanmagan", 13.5, 600, fz.TEXT, parent=self)
@@ -444,6 +459,8 @@ class _Detail(QFrame):
         self.ev = _Evidence(self)
         self.b_exp = self._ov_btn("expand", "To‘liq o‘lchamda ochish")
         self.b_exp.clicked.connect(self._open_full)
+        self.ev.clicked.connect(self._open_full)
+        self.ev.setCursor(Qt.CursorShape.PointingHandCursor)
         self.b_dl = self._ov_btn("download", "Rasmni saqlash")
         self.b_dl.clicked.connect(self._save_img)
         self.thumbs = [_Thumb(i, self) for i in range(4)]
@@ -571,25 +588,32 @@ class _Detail(QFrame):
             self.vals[-1].setText("    Yuborilmadi — qayta urinadi")
             fz.restyle(self.vals[-1], 12.5, 400, fz.RED)
             self.sync_dot.set_color(fz.RED)
+        elif sync == "internal":
+            self.vals[-1].setText("    Backend’ga yuborilmaydi")
+            fz.restyle(self.vals[-1], 12.5, 400, fz.MUTED)
+            self.sync_dot.set_color(fz.MUTED)
         else:
             self.vals[-1].setText("    Navbatda")
             fz.restyle(self.vals[-1], 12.5, 400, fz.MUTED)
             self.sync_dot.set_color(fz.MUTED)
         self.b_ok.setEnabled(status != "confirmed")
+        self.b_no.setEnabled(status != "rejected")
         # kadrlar: to'liq kadr, crop, so'ng shu kameraning qo'shni hodisalari
         self._frames = []
-        for key, is_crop in (("full_path", False), ("crop_path", True)):
+        for key, is_crop in (("full_path", False), ("crop_path", True), ("face_path", True)):
             p = _abs(v.get(key) or "")
             if p:
                 self._frames.append((str(p), is_crop, v))
         for r in related:
-            p = _abs(r.get("crop_path") or "") or _abs(r.get("full_path") or "")
+            p = _abs(r.get("face_path") or "") or _abs(r.get("crop_path") or "") or _abs(r.get("full_path") or "")
             if p and len(self._frames) < 4:
                 self._frames.append((str(p), True, r))
         crop_pm = v.get("_crop_pixmap")
         if not self._frames and isinstance(crop_pm, QPixmap):
             self._frames.append(("__pm__", True, v))
-        self._fi = 1 if len(self._frames) > 1 and self._frames[1][2] is v else 0
+        # Ochilganda eng foydalisi: yaqin yuz kadri, bo'lmasa kesim, bo'lmasa to'liq kadr
+        self._face = str(_abs(v.get("face_path") or "") or "")
+        self._fi = max((i for i, f in enumerate(self._frames) if f[2] is v), default=0)
         for path, _, _ in self._frames:
             if path != "__pm__":
                 _ImgLoader.get().request(path, "full")
@@ -613,9 +637,10 @@ class _Detail(QFrame):
             d = _ts_dt(ev)
             tid = ev.get("track_id")
             conf = ev.get("confidence")
-            label = " · ".join(x for x in (f"ID {int(tid)}" if isinstance(tid, (int, float)) and tid >= 0 else "",
-                                         "Shlem yo‘q", f"{float(conf):.2f}" if conf is not None else "") if x)
-            self.ev.set_data(self._img_for(path), is_crop, d.strftime("%H:%M:%S") if d else "", label)
+            is_face = path == self._face
+            label = "Yaqin kadr" if is_face else " · ".join(x for x in (f"ID {int(tid)}" if isinstance(tid, (int, float)) and tid >= 0 else "",
+                                         short_label(ev), f"{float(conf):.2f}" if conf is not None else "") if x)
+            self.ev.set_data(self._img_for(path), is_crop, d.strftime("%H:%M:%S") if d and not is_face else "", label)
         else:
             d = _ts_dt(self._v or {})
             self.ev.set_data(None, False, d.strftime("%H:%M:%S") if d else "", "")
@@ -633,9 +658,14 @@ class _Detail(QFrame):
         return self._frames[self._fi][0] if self._frames else ""
 
     def _open_full(self):
-        p = self._current_path()
-        if p and p != "__pm__":
-            QDesktopServices.openUrl(QUrl.fromLocalFile(p))
+        """Tanlangan kadr ilova ichida katta ochiladi: kamera kadri + yaqin kadr."""
+        if not self._frames:
+            return
+        path, _, ev = self._frames[self._fi]
+        if path == "__pm__":
+            return
+        from app.ui.widgets.image_viewer import ImageViewer, event_page
+        ImageViewer([event_page(ev)], 0, self).exec()
 
     def _save_img(self):
         p = self._current_path()
@@ -834,8 +864,10 @@ def _track_query(q: str) -> str:
 
 
 def _build_where(f: dict, with_status: bool = True) -> tuple[str, list]:
-    """Hodisalar filtrlari → SQL WHERE (rejected — noto'g'ri aniqlanganlar — doim chiqarib tashlanadi)."""
-    cond = [f"{_ST_SQL} != 'rejected'"]
+    """Hodisalar filtrlari → SQL WHERE. Noto'g'ri aniqlanganlar (rejected) faqat o'z filtrida
+    ko'rinadi; with_status=False — holatlar bo'yicha sanash uchun, hammasi kiradi."""
+    status = f.get("status", "all")
+    cond = ["1=1" if not with_status or status == "rejected" else f"{_ST_SQL} != 'rejected'"]
     params: list = []
     if f.get("ts_from") is not None:
         cond.append("timestamp >= ?")
@@ -858,21 +890,30 @@ def _build_where(f: dict, with_status: bool = True) -> tuple[str, list]:
     if f.get("conf"):
         cond.append("COALESCE(confidence,0) >= ?")
         params.append(f["conf"])
+    if f.get("type"):
+        cond.append(f"violation_type = '{AFTER_HOURS}'" if f["type"] == AFTER_HOURS else HELMET_STATS_SQL)
     q = f.get("search") or ""
     if q:
         pat = _like(q)
         cond.append("(camera_name LIKE ? ESCAPE '\\' OR employee_name LIKE ? ESCAPE '\\'"
                     " OR employee_id LIKE ? ESCAPE '\\' OR CAST(track_id AS TEXT) LIKE ? ESCAPE '\\')")
         params += [pat, pat, pat, _like(_track_query(q))]
-    if with_status and f.get("status", "all") != "all":
+    if with_status and status != "all":
         cond.append(f"{_ST_SQL} = ?")
-        params.append(f["status"])
+        params.append(status)
     return " AND ".join(cond), params
 
 
+_COUNT_KEYS = ("new", "review", "confirmed", "rejected")
+_REVIEW_LIMIT = 2000                  # bitta tez ko'rib chiqish seansidagi eng ko'p hodisa
+
+
 class ViolationsPage(QWidget):
+    _collect_failed = pyqtSignal(str)
+
     CONF_OPTS = [("Ishonch ≥ 0.00", 0.0), ("Ishonch ≥ 0.50", 0.5), ("Ishonch ≥ 0.70", 0.7),
                  ("Ishonch ≥ 0.80", 0.8), ("Ishonch ≥ 0.90", 0.9)]
+    TYPE_OPTS = [("Barcha hodisalar", ""), ("Shlemsiz", "helmet"), ("Taqiqlangan vaqt", AFTER_HOURS)]
     _CSV_FIELDS = ["id", "timestamp", "camera_name", "violation_type", "confidence", "track_id",
                    "employee_id", "employee_name", "review_status", "sync_status"]
 
@@ -883,13 +924,18 @@ class ViolationsPage(QWidget):
         self.cfg = cfg
         self._violations: list[dict] = []        # joriy filtrlarga mos, ko'rsatilayotgan qatorlar
         self._review: dict = {}
-        self._counts: dict[str, int] = {"new": 0, "review": 0, "confirmed": 0}
+        self._counts: dict[str, int] = dict.fromkeys(_COUNT_KEYS, 0)
         self._today_total = 0
         self._today_new = 0
         self._limit = _PAGE_LIMIT
         self._loading = False
         self._pending_reload = False
         self._exporting = False
+        self._reviewing = False
+        self.dataset = ReviewDataset()
+        # Bitta thread: "noto'g'ri" va uni bekor qilish tartib bilan bajarilsin
+        self._collector = ThreadPoolExecutor(max_workers=1, thread_name_prefix="viol-collect")
+        self._collect_failed.connect(lambda m: show_toast(self, m, "warning"))
         self._period = 0
         self._range = (date.today(), date.today())
         self._status_filter = "all"
@@ -897,6 +943,7 @@ class ViolationsPage(QWidget):
         self._dept_filter = None
         self._conf_min = 0.0
         self._search = ""
+        self._type_filter = ""            # "" | "helmet" | AFTER_HOURS
         self._selected = None
         self._items: list = []
         self._items_by_path: dict[str, list] = {}
@@ -920,11 +967,17 @@ class ViolationsPage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 22, 16, 16)
         root.setSpacing(0)
-        self.header = fz.PageHeader("Hodisalar", "Shlem kiymaslik holatlari — dalil kadrlar bilan.", gap=9)
+        self.header = fz.PageHeader("Hodisalar", "Dalil kadrlar bilan.", gap=9)
         self.period = _PeriodSeg()
         self.period.changed.connect(self._on_period)
         exp = fz.Button("Eksport (CSV)", "ghost", icon="download", icon_size=15, h=31, px=13, weight=500, pad=13, gap=7)
         exp.clicked.connect(self._export_csv)
+        rev = fz.Button("Tez ko‘rib chiqish", "primary", icon="check_dark", icon_size=15, h=31, px=13, pad=13, gap=7)
+        rev.clicked.connect(self._start_review)
+        self.dd_type = fz.Dropdown([t for t, _ in self.TYPE_OPTS], 0, h=31)
+        self.dd_type.changed.connect(self._on_type)
+        self.header.add_right(self.dd_type)
+        self.header.add_right(rev)
         self.header.add_right(self.period)
         self.header.add_right(exp)
         root.addWidget(self.header)
@@ -941,6 +994,7 @@ class ViolationsPage(QWidget):
             "new": fz.Chip("Yangi", "0", dot=fz.RED),
             "review": fz.Chip("Ko‘rib chiqilmoqda", "0"),
             "confirmed": fz.Chip("Tasdiqlandi", "0"),
+            "rejected": fz.Chip("Noto‘g‘ri", "0"),
         }
         for k, c in self.chips.items():
             c.clicked.connect(lambda _, kk=k: self._set_status_filter(kk))
@@ -1029,7 +1083,7 @@ class ViolationsPage(QWidget):
         return {"ts_from": int(datetime.combine(d_from, datetime.min.time()).timestamp()),
                 "ts_to": int(datetime.combine(d_to, datetime.max.time()).timestamp()),
                 "cam": self._cam_filter, "dept": self._dept_filter, "dept_cams": dept_cams,
-                "conf": self._conf_min, "search": self._search, "status": self._status_filter}
+                "conf": self._conf_min, "search": self._search, "type": self._type_filter, "status": self._status_filter}
 
     @staticmethod
     def _matches(v: dict, f: dict) -> bool:
@@ -1050,6 +1104,8 @@ class ViolationsPage(QWidget):
             elif did != f["dept"]:
                 return False
         if f["conf"] and float(v.get("confidence") or 0) < f["conf"]:
+            return False
+        if f.get("type") and is_after_hours(v) != (f["type"] == AFTER_HOURS):
             return False
         q = f["search"]
         if q:
@@ -1090,6 +1146,10 @@ class ViolationsPage(QWidget):
 
     def _on_conf(self, i):
         self._conf_min = self.CONF_OPTS[i][1]
+        self._reload_from_start()
+
+    def _on_type(self, i):
+        self._type_filter = self.TYPE_OPTS[i][1]
         self._reload_from_start()
 
     def _on_view(self, i):
@@ -1159,24 +1219,28 @@ class ViolationsPage(QWidget):
         self._after_load()
         self._violations = res["rows"]
         self._review = {_vid(v): (v.get("review_status") or "new") for v in self._violations}
-        self._counts = {k: int(res["counts"].get(k, 0)) for k in ("new", "review", "confirmed")}
+        self._counts = {k: int(res["counts"].get(k, 0)) for k in _COUNT_KEYS}
         self._today_total, self._today_new = res["today"], res["today_new"]
         cur = self._cam_filter
         opts = ["Barcha kameralar"] + list(res["names"])
         self.dd_cam.set_options(opts, opts.index(cur) if cur in opts else 0)
         self._rebuild_grid()
 
+    def _all_count(self) -> int:
+        """"Barchasi" — noto'g'ri aniqlanganlarsiz."""
+        return sum(n for k, n in self._counts.items() if k != "rejected")
+
     def _match_total(self) -> int:
         if self._status_filter == "all":
-            return sum(self._counts.values())
+            return self._all_count()
         return self._counts.get(self._status_filter, 0)
 
     def _update_counts(self):
         cnt = dict(self._counts)
-        cnt["all"] = sum(self._counts.values())
+        cnt["all"] = self._all_count()
         for k, c in self.chips.items():
             c.set_count(cnt.get(k, 0))
-        sub = (f"Shlem kiymaslik holatlari — dalil kadrlar bilan. Bugun {self._today_total} ta, "
+        sub = (f"Dalil kadrlar bilan. Bugun {self._today_total} ta, "
                f"{self._today_new} tasi ko‘rib chiqilmagan.")
         shown, total = len(self._violations), self._match_total()
         if total > shown:
@@ -1287,15 +1351,8 @@ class ViolationsPage(QWidget):
         if not isinstance(v.get("id"), int):
             show_toast(self, "Hodisa hali saqlanmoqda — birozdan so‘ng qayta urinib ko‘ring", "info")
             return
-        try:
-            ok = self.db.set_review_status(v["id"], status)
-        except Exception:
-            ok = False
-        if not ok:
-            # DB'ga yozilmagan holatni UI'da ko'rsatmaymiz — keyingi yuklashda qaytib chiqardi
-            show_toast(self, "Holat saqlanmadi — ma'lumotlar bazasi band yoki xato", "error")
+        if not self._apply_status(v, old, status):
             return
-        v["review_status"] = status
         self._review[vid] = status
         if old == status:
             return
@@ -1307,11 +1364,13 @@ class ViolationsPage(QWidget):
         if d is not None and d.date() == date.today():
             if status == "rejected":
                 self._today_total = max(0, self._today_total - 1)
+            elif old == "rejected":
+                self._today_total += 1
             if old == "new":
                 self._today_new = max(0, self._today_new - 1)
             elif status == "new":
                 self._today_new += 1
-        if status == "rejected" or (self._status_filter != "all" and status != self._status_filter):
+        if status != self._status_filter and (status == "rejected" or self._status_filter != "all"):
             self._remove_row(vid)
         else:
             for w in self._items:
@@ -1322,6 +1381,71 @@ class ViolationsPage(QWidget):
                 self.detail.load(v, status, self._related(v))
         self._update_counts()
         self._layout_grid()
+
+    def _apply_status(self, v: dict, old: str, status: str) -> bool:
+        """Holatni bazaga yozadi va o'qitish uchun yig'ilgan rasmlarni unga moslaydi."""
+        try:
+            ok = self.db.set_review_status(v["id"], status)
+        except Exception:
+            ok = False
+        if not ok:
+            # DB'ga yozilmagan holatni UI'da ko'rsatmaymiz — keyingi yuklashda qaytib chiqardi
+            show_toast(self, "Holat saqlanmadi — ma'lumotlar bazasi band yoki xato", "error")
+            return False
+        v["review_status"] = status
+        if old != status and "rejected" in (old, status):
+            self._collector.submit(self._collect, dict(v), status == "rejected")
+        return True
+
+    def _collect(self, v: dict, add: bool):
+        try:
+            if not add:
+                self.dataset.remove(v)
+            elif not self.dataset.add(v):
+                self._collect_failed.emit("Holat saqlandi, lekin rasm topilmadi — o‘qitish papkasiga qo‘shilmadi")
+        except OSError as exc:
+            self._collect_failed.emit(f"Holat saqlandi, lekin o‘qitish papkasi yangilanmadi: {exc}")
+
+    # ── tez ko'rib chiqish ──
+    def _start_review(self):
+        """Joriy filtrdagi baholanmagan hodisalar; tanlangan davrda bo'lmasa — barcha davrdan."""
+        if self._reviewing:
+            return
+        self._reviewing = True
+        f = {**self._filters(), "status": "all"}
+        db = self.db
+
+        def job():
+            for scope, flt in (("", f), ("barcha davr", {**f, "ts_from": None, "ts_to": None})):
+                where, params = _build_where(flt)
+                rows = [dict(r) for r in db._conn().execute(
+                    f"SELECT * FROM violations WHERE {where} AND {_ST_SQL} IN ('new','review')"
+                    " ORDER BY timestamp DESC, id DESC LIMIT ?", params + [_REVIEW_LIMIT]).fetchall()]
+                if rows:
+                    return rows, scope
+            return [], ""
+
+        def fail(exc):
+            self._reviewing = False
+            show_toast(self, f"Hodisalar yuklanmadi: {exc}", "error")
+
+        run_async(self, job, self._open_review, fail)
+
+    def _open_review(self, res):
+        rows, scope = res
+        try:
+            if not rows:
+                show_toast(self, "Ko‘rib chiqilmagan hodisa yo‘q", "success")
+                return
+            from app.ui.widgets.review_dialog import ReviewDialog
+            dlg = ReviewDialog(rows, lambda v, st: self._apply_status(v, v.get("review_status") or "new", st),
+                               self.dataset.root, scope, self)
+            win = self.window()
+            dlg.resize(int(win.width() * 0.86), int(win.height() * 0.88))
+            dlg.exec()
+        finally:
+            self._reviewing = False
+        self._load_violations()
 
     # ── eksport ──
     def _export_csv(self):
@@ -1396,6 +1520,31 @@ class ViolationsPage(QWidget):
         self._update_counts()
         self._layout_grid()
 
+    def on_evidence(self, data: dict):
+        """Hodisa to'ldirildi (yaqin kadr yoki tanilgan xodim): ro'yxat va ochiq tafsilot yangilanadi."""
+        if self._loading:
+            self._pending_reload = True
+            return
+        for i, v in enumerate(self._violations):
+            if (v.get("track_id") != data["track_id"] or v.get("camera_name") != data["camera_name"]
+                    or float(v.get("timestamp") or 0) < data["since"]):
+                continue
+            shown = self.detail._current_path() if self._selected == _vid(v) else None
+            on_full = shown is not None and shown == str(_abs(v.get("full_path") or "") or "")
+            v.update({k: data[k] for k in ("face_path", "employee_id", "employee_name", "identity_confidence")
+                      if k in data})
+            if "face_path" in data and i < len(self._items) and isinstance(self._items[i], _ListRow):
+                row = self._items[i]
+                same = self._items_by_path.get(row._path, [])
+                if row in same:
+                    same.remove(row)
+                row.set_image(str(_abs(v["face_path"]) or row._path))
+                self._items_by_path.setdefault(row._path, []).append(row)
+            if shown is not None:
+                self.detail.load(v, self._review.get(self._selected, "new"), self._related(v))
+                if on_full:
+                    self.detail._pick_frame(0)      # foydalanuvchi to'liq kadrni ko'rayotgan edi
+
     def _insert_top(self, v: dict):
         self._violations.insert(0, v)
         self._review[_vid(v)] = "new"
@@ -1423,7 +1572,7 @@ class ViolationsPage(QWidget):
                 return
             old = _vid(v)
             for k, val in row.items():
-                if k not in ("crop_path", "full_path") or val:
+                if k not in ("crop_path", "full_path", "face_path") or val:
                     v[k] = val
             new = _vid(v)
             if old != new:

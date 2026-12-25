@@ -27,6 +27,10 @@ saqlaydi hamda Telegram va backend API orqali xabar yuboradi.
   asoslangan (queue) worker: retry, eksponensial backoff, offline drain.
 - 👤 **FaceID (ixtiyoriy)** — YuNet + SFace embedding orqali xodimni tanish va
   ruxsat (access roster) nazorati.
+- 🌙 **Taqiqlangan vaqt** — berilgan oraliqda (masalan 22:00–05:00) kamerada odam ko‘rinsa,
+  "shlemsiz" emas, alohida xavfsizlik hodisasi va Telegram xabari (backend’ga yuborilmaydi).
+- ✅ **Tez ko‘rib chiqish** — hodisalar klaviaturada baholanadi (→ to‘g‘ri, ← noto‘g‘ri);
+  noto‘g‘rilarning rasmlari `training_data/notogri/` ga yig‘iladi (git’ga kirmaydi).
 - 📊 **Analitika** — kunlik/soatlik/haftalik statistika, bo'lim va kamera
   kesimida hisobotlar.
 - 🌗 **Dark / Light tema**, fullscreen, klaviatura yorliqlari, screenshot.
@@ -161,7 +165,7 @@ SmartGUI/
 │   │   ├── pages/               # main_window, dashboard/, cameras, violations, analytics, users, settings
 │   │   ├── widgets/             # camera_panel, video_label, violation_card, stat_card, bar_chart, polygon_editor
 │   │   └── styles/              # QSS + tema tokenlari
-│   └── models/                  # helmet_v4.pt, helmet_v3.pt, helmet_yolo26s/n.pt, yunet.onnx, sface.onnx (git'ga kirmaydi)
+│   └── models/                  # helmet_v5.pt, helmet_v4.pt, helmet_v3.pt, helmet_yolo26s/n.pt, yunet.onnx, sface.onnx (git'ga kirmaydi)
 ├── docs/                        # Batafsil hujjatlar (o'zbekcha)
 ├── images/                      # SVG ikonalar, logo
 ├── violations/                  # Buzilish rasmlari (runtime)
@@ -177,7 +181,7 @@ SmartGUI/
 
 - **Python 3.10+** (Windows tavsiya etiladi; ilova win32 uchun moslangan)
 - AI rejim uchun: **PyTorch + CUDA** (GPU bilan tavsiya etiladi)
-- YOLO modellari: `app/models/helmet_v4.pt` (standart — kichik/uzoq odamlarni yaxshi topadi), `helmet_v3.pt`, `helmet_yolo26s.pt`, `helmet_yolo26n.pt` (yengil) — Sozlamalar → AI model → **Model** da tanlanadi.
+- YOLO modellari: `app/models/helmet_v4.pt` (standart — kichik/uzoq odamlarni yaxshi topadi), `helmet_v5.pt` (eng aniq, og‘irroq; 1280 o‘lcham avtomatik tanlanadi), `helmet_v3.pt`, `helmet_yolo26s.pt`, `helmet_yolo26n.pt` (yengil) — Sozlamalar → AI model → **Model** da tanlanadi.
   v4 qanday o'qitilgani: `D:\Data Sentir\smart_v4_build.py` (asl data qayta bo'lingan, 3×3 "uzoqlashtirish" mozaikasi + kuchli augment) va `train_v4.py` (COCO person head, freeze=6; eng yaxshi natija ~25-epoch, keyin kesishma kameralarida odamni "unutadi")
 
 ### Qadamlar
@@ -201,7 +205,7 @@ pip install -r requirements.txt
 pip install torch torchvision
 
 # 6. Modelni joylashtirish
-#    app/models/helmet_v4.pt (+ ixtiyoriy helmet_v3 / helmet_yolo26s / helmet_yolo26n)  (shlem detection modellari)
+#    app/models/helmet_v4.pt (+ ixtiyoriy helmet_v5 / helmet_v3 / helmet_yolo26s / helmet_yolo26n)  (shlem detection modellari)
 #    app/models/yunet.onnx + sface.onnx  (FaceID uchun, ixtiyoriy)
 
 # 7. Konfiguratsiya
@@ -252,6 +256,19 @@ run.bat service remove    # xizmatni o'chirish
 | `Ctrl+Q` | Chiqish |
 
 ---
+
+### Uzluksiz ishlash (zavod rejimi)
+
+Zavodga o'rnatish tartibi: [docs/ORNATISH_UZ.md](docs/ORNATISH_UZ.md).
+
+- **Kuzatuvchi** (`app/bootstrap/supervisor.py`): `main.py` ilovani alohida jarayonda ochadi. Ilova
+  qulasa yoki oynasi ~3 daqiqa qotib qolsa, qayta ochiladi (3 s dan 5 daqiqagacha kutib).
+  Foydalanuvchi o'zi yopsa — qayta ochilmaydi. Jurnal: `logs/supervisor.log`.
+- **AI**: xato aniqlash oqimini to'xtatmaydi. 20 ta ketma-ket xatodan yoki model 2 daqiqa javob
+  bermasa AI qayta yuklanadi; 15 daqiqa ichida yana buzilsa — butun dastur qayta ochiladi.
+- **Kamera**: kutilmagan xatodan keyin 10 s da o'zi qayta ochiladi.
+- **Disk**: 10 GB dan kam qolsa ogohlantiradi, 1 GB dan kam qolsa rasm yozilmaydi (hodisa yoziladi).
+- **Avtomatik ochilish**: Sozlamalar → Ko'rinish → "Windows bilan birga ochilsin".
 
 ## Konfiguratsiya (`settings.json`)
 

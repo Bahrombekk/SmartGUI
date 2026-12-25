@@ -19,6 +19,7 @@ models/
 
 # Logs (faqat .log fayllar, papkani saqla)
 logs/*.log
+logs/heartbeat
 *.log
 
 # Violations (real rasm fayllar, papkani saqla)
@@ -73,8 +74,6 @@ yolov8*.pt
 installer/Output/
 
 # Shaxsiy sinov skriptlari va oqim yozuvlari (maxfiy ma'lumot bor — git'ga qo'shilmasin)
-ezvz.py
-ezviz_token.json
 m[0-9]*.py
 tests.py
 *.ts
@@ -90,3 +89,6 @@ smartgui.lock
 
 # Xodimlarning yuz rasmlari (FaceID) — shaxsiy ma'lumot, repoga kirmasin
 faces/
+
+# O'qitish uchun yig'ilgan kadrlar (ishchilar surati bor)
+training_data/

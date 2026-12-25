@@ -1,6 +1,7 @@
 """
-FeedView — Figma kamera kadri: rasm "cover" (bo'sh joysiz to'ldirish),
-yumaloq burchak bilan kesiladi; holatlar: ulanmoqda / signal yo'q.
+FeedView — Figma kamera kadri, yumaloq burchakli; holatlar: ulanmoqda / signal yo'q.
+cover=True — bo'sh joysiz to'ldiradi, chetlari kesiladi (kichik plitkalar);
+cover=False — kadr to'liq ko'rinadi (kuzatuv ko'rinishlari: chetdagi odam yashirinmasin).
 
 Worker thread'dan QImage (yoki legacy np.ndarray) qabul qiladi.
 """
@@ -23,7 +24,7 @@ class FeedView(QWidget):
 
     def __init__(self, radius: float = 10, bg: str = fz.CARD_DEEP, gradient_h: int = 0,
                  offline_text: str = "Signal yo‘q · qayta ulanmoqda", connecting_text: str = "Ulanmoqda",
-                 parent=None):
+                 cover: bool = True, parent=None):
         super().__init__(parent)
         self._r = radius
         self._bg = QColor(bg)
@@ -33,7 +34,7 @@ class FeedView(QWidget):
         self._offline_text = offline_text
         self._connecting_text = connecting_text
         self._dots = 0
-        self._cover = True
+        self._cover = bool(cover)
         self._src_size = (16, 9)            # oxirgi kadr o'lchami (zona mapping uchun)
         self._reserve_bottom = 0            # pastdagi overlay (nom qatori) egallagan joy
         self._was_live = False

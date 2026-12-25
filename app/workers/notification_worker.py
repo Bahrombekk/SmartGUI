@@ -28,11 +28,13 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 from PyQt6.QtCore import QThread
 
 from app.application.services.notification_queue_service import NotificationQueueService
+from app.domain.violation_types import is_after_hours
 
 _log = logging.getLogger(__name__)
 
@@ -40,8 +42,10 @@ _log = logging.getLogger(__name__)
 _SHUTDOWN_HTTP_TIMEOUT = 3.0
 _NORMAL_HTTP_TIMEOUT = 15.0
 
-# Shu 4xx kodlar vaqtinchalik (auth yangilanadi / timeout / rate-limit)
-_TRANSIENT_4XX = (401, 408, 429)
+# Shu 4xx kodlar vaqtinchalik: auth yangilanadi / timeout / rate-limit, hamda
+# sozlama xatolari (403 ruxsat yo'q, 404/405 noto'g'ri URL) — admin sozlamani
+# tuzatgach yozuvlar yuborilishi kerak, aks holda ular abadiy yo'qoladi.
+_TRANSIENT_4XX = (401, 403, 404, 405, 408, 429)
 
 
 class _ChannelDisabled(Exception):
@@ -50,8 +54,9 @@ class _ChannelDisabled(Exception):
 
 def is_permanent_error(exc: BaseException) -> bool:
     """Qayta urinish foyda bermaydigan xato (server so'rovni rad etgan)."""
-    if getattr(exc, "permanent", False):
-        return True
+    flag = getattr(exc, "permanent", None)
+    if flag is not None:
+        return bool(flag)   # manba o'zi aniq belgilagan (masalan login xatosi)
     status = getattr(getattr(exc, "response", None), "status_code", None)
     try:
         status = int(status)
@@ -160,6 +165,8 @@ class NotificationWorker(QThread):
         try:
             if channel == "telegram":
                 self._send_telegram(job_id, payload)
+            elif channel == "telegram_edit":
+                self._edit_telegram(job_id, payload)
             elif channel == "backend":
                 self._send_backend(payload)
             else:
@@ -200,12 +207,14 @@ class NotificationWorker(QThread):
             # chat'ga qayta yubormasin.
             delivered.append(chat_id)
             payload["delivered_chat_ids"] = list(delivered)
+            if image_bytes is not None and notifier.message_ids:
+                payload["message_ids"] = {**(payload.get("message_ids") or {}), **notifier.message_ids}
             try:
                 self.db.update_notification_job(job_id, payload=payload)
             except Exception as exc:
                 _log.warning("Job #%s delivered_chat_ids saqlanmadi: %s", job_id, exc)
 
-        caption = f"⚠️ Shlem yo'q! ID:{payload.get('track_id', '?')}"
+        caption = self._caption(payload)
         image_bytes = self._load_image(payload)
         if image_bytes is not None:
             notifier.send_photo_bytes(image_bytes, caption, skip_chat_ids=delivered,
@@ -213,8 +222,50 @@ class NotificationWorker(QThread):
         else:
             # Rasm saqlanmagan (save_violations=False) — matnli xabar
             camera = payload.get("camera_name", "")
-            text = caption + (f"\nKamera: {camera}" if camera else "")
+            text = caption + (f"\nKamera: {camera}" if camera and camera not in caption else "")
             notifier.send_message(text, skip_chat_ids=delivered, on_delivered=on_delivered)
+
+    def _edit_telegram(self, job_id: int, payload: dict):
+        """Odam yaqinlashdi: avval yuborilgan xabardagi rasm yaqin kadrga almashtiriladi."""
+        if not (self.cfg.telegram_enabled and self.cfg.telegram_token and self.cfg.telegram_chat_ids):
+            raise _ChannelDisabled("telegram cfg da o'chirilgan")
+        event, job = self.db.get_telegram_edit_context(int(payload.get("violation_id") or -1))
+        if event is None or job is None:
+            raise _ChannelDisabled("hodisa yoki uning xabari topilmadi")
+        if job["status"] in ("pending", "sending"):
+            raise RuntimeError("asl xabar hali yuborilmagan")       # backoff bilan qayta uriniladi
+        sent = self.queue.decode_payload(job["payload"])
+        ids = sent.get("message_ids") or {}
+        image = self._read_file(event.get("face_path") or "")
+        if not ids or image is None:
+            raise _ChannelDisabled("almashtiriladigan xabar yoki yaqin kadr yo'q")
+        from app.infrastructure.notifications.telegram_notifier import TelegramNotifier
+
+        done = [str(c) for c in payload.get("delivered_chat_ids") or []]
+
+        def on_delivered(chat_id: str):
+            done.append(chat_id)
+            payload["delivered_chat_ids"] = list(done)
+            self.db.update_notification_job(job_id, payload=payload)
+
+        if event.get("employee_name"):      # xodim yaqinlashgach tanilgan bo'lishi mumkin
+            sent["employee_name"] = event["employee_name"]
+        TelegramNotifier(self.cfg.telegram_token, self.cfg.telegram_chat_ids,
+                         timeout=self._http_timeout).edit_photo(
+            image, self._caption(sent), ids, skip_chat_ids=done, on_delivered=on_delivered)
+
+    @staticmethod
+    def _caption(payload: dict) -> str:
+        if not is_after_hours(payload):
+            return f"⚠️ Shlem yo'q! ID:{payload.get('track_id', '?')}"
+        lines = ["🚨 XAVFSIZLIK: taqiqlangan vaqtda odam aniqlandi!"]
+        if payload.get("camera_name"):
+            lines.append(f"Kamera: {payload['camera_name']}")
+        if payload.get("employee_name"):
+            lines.append(f"Xodim: {payload['employee_name']}")
+        if payload.get("timestamp"):
+            lines.append(f"Vaqt: {datetime.fromtimestamp(float(payload['timestamp'])):%d.%m.%Y %H:%M:%S}")
+        return "\n".join(lines)
 
     def _send_backend(self, payload: dict):
         if not (self.cfg.backend_enabled and self.cfg.get("backend_url", "")):

@@ -5,6 +5,7 @@ import time
 import numpy as np
 
 from app.domain.entities import ViolationEvent
+from app.domain.violation_types import AFTER_HOURS
 from app.infrastructure.notifications.backend_client import make_idempotency_key
 from app.infrastructure.persistence.file_storage import ViolationFileStorage
 from app.infrastructure.persistence.sqlite_db import ViolationsDB
@@ -57,7 +58,13 @@ class ViolationService:
             camera_id=camera_id,
         )
 
-        sync_status = "queued" if backend else "local"
+        if violation_type == AFTER_HOURS:
+            # Backend so'rovida hodisa turi yo'q — u yerda "shlemsiz" bo'lib ko'rinardi.
+            # 'internal' — backfill ham yubormaydi.
+            backend = None
+            sync_status = "internal"
+        else:
+            sync_status = "queued" if backend else "local"
         violation = dict(
             track_id=track_id,
             crop_path=crop_path,

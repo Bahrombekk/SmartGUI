@@ -10,6 +10,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from app.shared.winsys import DISK_STOP_GB, free_gb
+
 _log = logging.getLogger(__name__)
 
 
@@ -40,6 +42,21 @@ def write_jpeg(path: str | Path, image: np.ndarray, quality: int = 92) -> bool:
         return False
 
 
+_full_logged_at = 0.0
+
+
+def disk_full(output_dir) -> bool:
+    """Diskda joy deyarli qolmagan — rasm yozilmaydi, baza ishlashda davom etadi."""
+    global _full_logged_at
+    free = free_gb(output_dir)
+    if free is None or free >= DISK_STOP_GB:
+        return False
+    if time.time() - _full_logged_at > 600:
+        _full_logged_at = time.time()
+        _log.error("Diskda %.2f GB qoldi — buzilish rasmlari saqlanmayapti", free)
+    return True
+
+
 def violation_file_stem(timestamp: float, track_id: int, camera_id=None) -> str:
     """Takrorlanmas fayl nomi asosi: sana_vaqt_ms + kamera + track + qisqa uuid.
 
@@ -55,6 +72,19 @@ def violation_file_stem(timestamp: float, track_id: int, camera_id=None) -> str:
 
 class ViolationFileStorage:
     """Stores crop and full-frame images for a detected violation."""
+
+    @staticmethod
+    def save_face_image(image: np.ndarray, output_dir: Path, track_id: int, camera_id=None) -> str:
+        """Yaqin yuz kadrini yozadi; yozilmasa bo'sh satr."""
+        if disk_full(output_dir):
+            return ""
+        try:
+            Path(output_dir).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            _log.error("Buzilishlar papkasini yaratib bo'lmadi (%s): %s", output_dir, exc)
+            return ""
+        path = Path(output_dir) / f"face_{violation_file_stem(time.time(), track_id, camera_id)}.jpg"
+        return str(path) if write_jpeg(path, image, 95) else ""
 
     def save_violation_images(
         self,
@@ -84,6 +114,8 @@ class ViolationFileStorage:
         crop = frame[cy1:cy2, cx1:cx2].copy()
 
         output_dir = Path(output_dir)
+        if disk_full(output_dir):
+            return "", "", crop if crop.size > 0 else None
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:

@@ -7,10 +7,12 @@
 ; saqlanadi — app/shared/paths.py shu yo'lni tanlaydi.
 
 #define AppName      "SafeZone"
-#define AppVersion   "1.1.0"
+#define AppVersion   "1.2.0"
 #define AppPublisher "SafeZone"
 #define AppExe       "SafeZone.exe"
-#define DistDir      "..\dist\SafeZone"
+#ifndef DistDir
+  #define DistDir    "..\dist\SafeZone"
+#endif
 
 [Setup]
 AppId={{6B1E6E0A-4C3A-4B7E-9C51-5AFE20E0A001}

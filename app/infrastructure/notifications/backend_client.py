@@ -204,7 +204,13 @@ class BackendClient:
         return payload
 
     def _post_event(self, requests, payload: dict, idempotency_key: str | None = None):
-        token = self._access_token(requests)
+        try:
+            token = self._access_token(requests)
+        except Exception as exc:
+            # Login muvaffaqiyatsiz — bu buzilish yozuvining aybi emas, sozlama
+            # (login/parol/URL) tuzatilgach qayta yuborilishi kerak.
+            exc.permanent = False
+            raise
         url = f"{self.base_url}{_CREATE_PATH}"
 
         def headers(tok):
@@ -217,7 +223,11 @@ class BackendClient:
         resp = requests.post(url, json=payload, headers=headers(token), timeout=self.timeout)
         if resp.status_code == 401:
             # Token muddati tugagan bo'lishi mumkin — yangilab bir marta qayta urinamiz.
-            token = self._access_token(requests, force=True)
+            try:
+                token = self._access_token(requests, force=True)
+            except Exception as exc:
+                exc.permanent = False
+                raise
             resp = requests.post(url, json=payload, headers=headers(token), timeout=self.timeout)
         resp.raise_for_status()
         return resp

@@ -13,6 +13,8 @@ from pathlib import Path
 import json
 import time
 
+from app.domain.violation_types import HELMET_STATS_SQL
+
 _log = logging.getLogger(__name__)
 
 
@@ -142,6 +144,8 @@ class ViolationsDB:
             self._ensure_column(conn, "violations", "sync_status", "TEXT DEFAULT 'queued'")
             # Hodisalar sahifasi: ko'rib chiqish holati (new | review | confirmed | rejected)
             self._ensure_column(conn, "violations", "review_status", "TEXT DEFAULT 'new'")
+            # Odam yaqinlashganda olingan eng yaxshi yuz kadri (dalil rasmlari o'zgarmaydi)
+            self._ensure_column(conn, "violations", "face_path", "TEXT DEFAULT ''")
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_violations_timestamp
                 ON violations (timestamp)
@@ -613,18 +617,70 @@ class ViolationsDB:
             conn.commit()
             return cur.rowcount
 
+    def update_violation_face(self, track_id: int, camera_name: str, face_path: str,
+                              since_ts: int) -> list[str] | None:
+        """Shu track hodisalariga yaxshiroq yuz kadrini qo'yadi. Almashtirilgan eski
+        fayllar ro'yxatini qaytaradi; mos hodisa bo'lmasa — None."""
+        where = " WHERE track_id=? AND camera_name=? AND timestamp>=?"
+        key = (track_id, camera_name, since_ts)
+        with self._write_lock:
+            conn = self._conn()
+            rows = conn.execute("SELECT face_path FROM violations" + where, key).fetchall()
+            if not rows:
+                return None
+            conn.execute("UPDATE violations SET face_path=?" + where, (face_path, *key))
+            conn.commit()
+        return sorted({r["face_path"] for r in rows if r["face_path"] and r["face_path"] != face_path})
+
+    def add_telegram_edit_jobs(self, track_id: int, camera_name: str, since_ts: int) -> int:
+        """Telegramga ketgan (yoki navbatdagi) xabarlar rasmini yaqin kadrga almashtirish ishi.
+
+        Hali bajarilmagan ish bo'lsa takrorlanmaydi: rasm yo'li yuborish paytida o'qiladi."""
+        now = int(datetime.now().timestamp())
+        with self._write_lock:
+            conn = self._conn()
+            ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM violations WHERE track_id=? AND camera_name=? AND timestamp>=?"
+                " AND COALESCE(face_path,'') != ''", (track_id, camera_name, since_ts))]
+            added = 0
+            for vid in ids:
+                if self._telegram_job(conn, "telegram", vid) is None:
+                    continue
+                job = self._telegram_job(conn, "telegram_edit", vid)
+                if job is not None and job["status"] == "pending":
+                    continue
+                self._insert_job(conn, "telegram_edit", {"violation_id": vid}, now)
+                added += 1
+            conn.commit()
+            return added
+
+    @staticmethod
+    def _telegram_job(conn: sqlite3.Connection, channel: str, violation_id: int):
+        return conn.execute(
+            "SELECT * FROM notification_jobs WHERE channel=?"
+            " AND json_extract(payload, '$.violation_id')=? ORDER BY id DESC LIMIT 1",
+            (channel, violation_id)).fetchone()
+
+    def get_telegram_edit_context(self, violation_id: int) -> tuple[dict | None, dict | None]:
+        """(hodisa, uning asl telegram job'i) — topilmasa None."""
+        conn = self._conn()
+        v = conn.execute("SELECT * FROM violations WHERE id=?", (violation_id,)).fetchone()
+        job = self._telegram_job(conn, "telegram", violation_id)
+        return (dict(v) if v else None), (dict(job) if job else None)
+
     def get_unsynced_violations(self, limit: int = 1000) -> list[dict]:
         """Hech qachon navbatga qo'yilmagan buzilishlar (eng eskisidan boshlab).
 
         'queued' — job yaratilgan, 'synced' — yuborilgan. Qolgani backfill
         uchun: 'local' (o'sha paytda backend o'chiq edi) va 'failed' (job
         retry'lari tugagan — masalan uzoq internet uzilishi). 'rejected' —
-        backend uni abadiy rad etgan (4xx), qayta yuborilmaydi.
+        backend uni abadiy rad etgan (4xx), qayta yuborilmaydi. 'internal' —
+        backend'ga umuman yuborilmaydigan tur (taqiqlangan vaqt).
         """
         conn = self._conn()
         rows = conn.execute(
             "SELECT * FROM violations"
-            " WHERE COALESCE(sync_status, '') NOT IN ('queued', 'synced', 'rejected')"
+            " WHERE COALESCE(sync_status, '') NOT IN ('queued', 'synced', 'rejected', 'internal')"
             " ORDER BY timestamp ASC LIMIT ?",
             (limit,),
         ).fetchall()
@@ -693,6 +749,8 @@ class ViolationsDB:
         if violation_type:
             conditions.append("violation_type = ?")
             params.append(violation_type)
+        else:
+            conditions.append(HELMET_STATS_SQL)     # taqiqlangan vaqt — buzilish emas, alohida hodisa
         conn = self._conn()
         row = conn.execute(
             "SELECT COUNT(*) as cnt FROM violations WHERE " + " AND ".join(conditions),
@@ -733,7 +791,7 @@ class ViolationsDB:
         else:
             cond, param = "camera_name = ?", camera_name
         row = self._conn().execute(
-            f"SELECT COUNT(*) AS cnt FROM violations WHERE timestamp BETWEEN ? AND ? AND {cond}",
+            f"SELECT COUNT(*) AS cnt FROM violations WHERE timestamp BETWEEN ? AND ? AND {cond} AND {HELMET_STATS_SQL}",
             (ts_from, ts_to, param),
         ).fetchone()
         return int(row["cnt"]) if row else 0
@@ -743,10 +801,10 @@ class ViolationsDB:
         ts_from = int(datetime.combine(today, datetime.min.time()).timestamp())
         ts_to = int(datetime.combine(today, datetime.max.time()).timestamp())
         conn = self._conn()
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT camera_id, COUNT(*) AS cnt
             FROM violations
-            WHERE timestamp BETWEEN ? AND ? AND camera_id IS NOT NULL
+            WHERE timestamp BETWEEN ? AND ? AND camera_id IS NOT NULL AND {HELMET_STATS_SQL}
             GROUP BY camera_id
         """, (ts_from, ts_to)).fetchall()
         return {int(row["camera_id"]): int(row["cnt"]) for row in rows}
@@ -956,11 +1014,11 @@ class ViolationsDB:
         ts_from = int(datetime.combine(target_date, datetime.min.time()).timestamp())
         ts_to   = int(datetime.combine(target_date, datetime.max.time()).timestamp())
         conn = self._conn()
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT CAST(strftime('%H', datetime(timestamp, 'unixepoch', 'localtime')) AS INTEGER) AS hour,
                    COUNT(*) AS cnt
             FROM violations
-            WHERE timestamp BETWEEN ? AND ?
+            WHERE timestamp BETWEEN ? AND ? AND {HELMET_STATS_SQL}
             GROUP BY hour
         """, (ts_from, ts_to)).fetchall()
         raw = {row["hour"]: row["cnt"] for row in rows}

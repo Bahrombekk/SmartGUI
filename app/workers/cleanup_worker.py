@@ -9,10 +9,16 @@ Ikki alohida retention:
 from __future__ import annotations
 
 import os
+import re
 import time
 from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
+
+
+# Faqat dasturning o'zi yozgan rasmlar: papka sifatida umumiy joy (masalan D:\\) tanlangan
+# bo'lsa, foydalanuvchining boshqa rasmlariga tegilmaydi.
+_OWN_FILE = re.compile(r"^(crop|full|face)_\d.*\.jpg$", re.IGNORECASE)
 
 
 def _norm(path) -> str:
@@ -75,6 +81,8 @@ class CleanupWorker(QThread):
         protected = self._protected_paths()
         deleted = 0
         for path in root.rglob("*.jpg"):
+            if not _OWN_FILE.match(path.name):
+                continue
             try:
                 if path.stat().st_mtime < cutoff and _norm(path) not in protected:
                     os.remove(path)
