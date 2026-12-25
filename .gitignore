@@ -19,6 +19,7 @@ models/
 
 # Logs (faqat .log fayllar, papkani saqla)
 logs/*.log
+logs/heartbeat
 *.log
 
 # Violations (real rasm fayllar, papkani saqla)
@@ -58,13 +59,36 @@ settings.json
 dist/
 build/
 *.spec
+!SmartGUI.spec
 
 # Training / runs
 runs/
-tests/
 train.py
 yolov8*.pt
 
 # SQLite WAL/SHM
 *.db-wal
 *.db-shm
+
+# Inno Setup natijasi
+installer/Output/
+
+# Shaxsiy sinov skriptlari va oqim yozuvlari (maxfiy ma'lumot bor — git'ga qo'shilmasin)
+m[0-9]*.py
+tests.py
+*.ts
+*.bak
+*.corrupt.*
+smartgui_recovered.db
+torchinductor_*/
+
+# Sozlamalar zaxiralari (token va parollar bor)
+settings.json.bak
+settings.json.bad.*
+smartgui.lock
+
+# Xodimlarning yuz rasmlari (FaceID) — shaxsiy ma'lumot, repoga kirmasin
+faces/
+
+# O'qitish uchun yig'ilgan kadrlar (ishchilar surati bor)
+training_data/

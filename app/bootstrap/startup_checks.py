@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.shared.paths import resource_path
+
 
 @dataclass(frozen=True)
 class CheckResult:
@@ -32,6 +34,15 @@ def run_startup_checks(cfg, db) -> list[CheckResult]:
     except Exception as exc:
         results.append(CheckResult("Config sync", False, str(exc)))
 
+    # Bitta kamera ikki marta qo'shilgan bo'lsa har buzilish ikki marta yoziladi
+    urls: dict[str, list[str]] = {}
+    for camera in cfg.get_enabled_cameras():
+        url = str(camera.get("rtsp_url", "") or "").strip()
+        if url:
+            urls.setdefault(url, []).append(str(camera.get("name", "")))
+    same = [" = ".join(names) for names in urls.values() if len(names) > 1]
+    results.append(CheckResult("Bir xil manzilli kameralar", not same, ", ".join(same) or "OK"))
+
     model_path = Path(str(getattr(cfg, "model_path", "") or cfg.get("model_path", "") or ""))
     model_enabled = bool(getattr(cfg, "ai_model_enabled", False))
     if model_enabled:
@@ -60,7 +71,7 @@ def run_startup_checks(cfg, db) -> list[CheckResult]:
     except Exception as exc:
         results.append(CheckResult("Database", False, str(exc)))
 
-    image_dir = Path("images")
+    image_dir = resource_path("images")
     required = ["dashboard.svg", "camera.svg", "layout-4x2.svg", "expand.svg"]
     missing = [name for name in required if not (image_dir / name).exists()]
     results.append(CheckResult("Assets", not missing, "Missing: " + ", ".join(missing) if missing else "OK"))

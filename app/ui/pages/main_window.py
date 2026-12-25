@@ -3,6 +3,7 @@ MainWindow тАФ asosiy oyna.
 SmartHelmet dizayni: maxsus top navbar + dashboard + violations + analytics.
 """
 
+import sys
 import time
 from pathlib import Path
 
@@ -12,12 +13,19 @@ import numpy as np
 from PyQt6.QtWidgets import (
     QMainWindow, QStackedWidget, QStatusBar, QLabel, QPushButton,
     QMessageBox, QSizePolicy, QWidget, QHBoxLayout, QVBoxLayout,
-    QApplication, QLineEdit
+    QApplication, QLineEdit, QAbstractButton, QComboBox, QAbstractSpinBox,
+    QAbstractItemView, QTextEdit, QPlainTextEdit, QAbstractSlider,
 )
-from PyQt6.QtCore import Qt, QTimer, QSize
-from PyQt6.QtGui import QAction, QKeySequence, QFont, QColor, QIcon, QPixmap, QImage, QPainter, QBrush, QShortcut
+from PyQt6.QtCore import Qt, QTimer, QSize, QEvent
+from PyQt6.QtGui import QAction, QKeySequence, QFont, QColor, QIcon, QPixmap, QImage, QPainter, QBrush, QShortcut, QKeyEvent
 
+from app.ui.widgets.app_dialog import AppMessageBox
+from app.ui.widgets.toast import show_toast
+from app.ui.widgets.frameless import (
+    GLYPH_CLOSE, GLYPH_MAX, GLYPH_MIN, GLYPH_RESTORE, EdgeResizer,
+)
 from app.config.settings_manager import ConfigManager
+from app.bootstrap import supervisor
 from app.bootstrap.startup_checks import run_startup_checks
 from app.infrastructure.persistence.sqlite_db import ViolationsDB
 from app.ui.controllers.camera_runtime_controller import CameraRuntimeController
@@ -26,7 +34,7 @@ from app.ui.pages.cameras_page import CamerasPage
 from app.ui.pages.violations_page import ViolationsPage
 from app.ui.pages.analytics_page import AnalyticsPage
 from app.ui.pages.users_page import UsersPage
-from app.ui.pages.settings_dialog import SettingsPage
+from app.ui.pages.settings_page import SettingsPage
 from app.ui.styles import C, build_main_stylesheet as get_main_stylesheet, set_theme
 
 
@@ -34,501 +42,7 @@ from app.ui.styles import C, build_main_stylesheet as get_main_stylesheet, set_t
 #  Top Navbar
 # тФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФА
 
-class TopNavBar(QWidget):
-    """SmartHelmet dizaynidagi gorizontal top navbar."""
-
-    PAGE_DASHBOARD  = 0
-    PAGE_REPORTS    = 3
-    PAGE_ANALYTICS  = 2
-    PAGE_USERS      = 5
-    PAGE_SETTINGS   = 6
-
-    def __init__(self, on_page_change, on_settings, on_quit, on_search=None,
-                 on_notifications=None, on_theme_change=None, on_refresh=None, parent=None):
-        super().__init__(parent)
-        self._on_page_change = on_page_change
-        self._on_settings    = on_settings
-        self._on_quit        = on_quit
-        self._on_search      = on_search
-        self._on_notifications = on_notifications
-        self._on_theme_change = on_theme_change
-        self._on_refresh = on_refresh
-        self._nav_btns: dict[int, QPushButton] = {}
-        self._icon_dir = Path(__file__).resolve().parents[3] / "images"
-        self._notif_count = 0
-        self._is_light_mode = False
-        self._restore_maximized_after_fullscreen = True
-
-        self.setFixedHeight(58)
-        self.setStyleSheet("background: #0c1a2e;")
-        self._setup_ui()
-
-    def _setup_ui(self):
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 12, 0)
-        lay.setSpacing(0)
-
-        # тФАтФА Nav tugmalari тФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФА
-        nav_items = [
-            (self.PAGE_DASHBOARD, "Dashboard", "dashboard.svg"),
-            (1,                   "Cameras",   "camera.svg"),
-            (self.PAGE_ANALYTICS, "Analytics", "analytics.svg"),
-            (self.PAGE_REPORTS,   "Reports",   "reports.svg"),
-            (self.PAGE_USERS,     "Users",     "users.svg"),
-        ]
-
-        for page_id, label, icon_name in nav_items:
-            btn = QPushButton(label)
-            btn.setCheckable(True)
-            btn.setFixedHeight(58)
-            btn.setMinimumWidth(86)
-            btn.setIcon(self._icon(icon_name))
-            btn.setIconSize(QSize(16, 16))
-            btn.setStyleSheet(self._nav_style())
-            btn.clicked.connect(lambda _, p=page_id: self._nav_click(p))
-            lay.addWidget(btn)
-            self._nav_btns[page_id] = btn
-
-        settings_btn = QPushButton("Settings")
-        settings_btn.setCheckable(True)
-        settings_btn.setFixedHeight(58)
-        settings_btn.setMinimumWidth(86)
-        settings_btn.setIcon(self._icon("settings.svg"))
-        settings_btn.setIconSize(QSize(16, 16))
-        settings_btn.setStyleSheet(self._nav_style())
-        settings_btn.clicked.connect(lambda: self._nav_click(self.PAGE_SETTINGS))
-        lay.addWidget(settings_btn)
-        self._nav_btns[self.PAGE_SETTINGS] = settings_btn
-
-        self._refresh_btn = QPushButton("Refresh")
-        self._refresh_btn.setFixedHeight(58)
-        self._refresh_btn.setMinimumWidth(86)
-        self._refresh_btn.setIcon(self._colored_icon("refresh.svg", C("text_primary"), 16))
-        self._refresh_btn.setIconSize(QSize(16, 16))
-        self._refresh_btn.setToolTip("Dastur interfeysini to'liq yangilash")
-        self._refresh_btn.setStyleSheet(self._nav_style())
-        self._refresh_btn.clicked.connect(self._refresh_requested)
-        lay.addWidget(self._refresh_btn)
-
-        # ── Logo (markaz) ─────────────────────────────────────────────────────
-        lay.addStretch(1)
-
-        logo_w = QWidget()
-        logo_w.setStyleSheet("background: transparent;")
-        logo_lay = QHBoxLayout(logo_w)
-        logo_lay.setContentsMargins(0, 0, 0, 0)
-        logo_lay.setSpacing(12)
-
-        self._logo_circle = QLabel("SZ")
-        self._logo_circle.setFixedSize(38, 38)
-        self._logo_circle.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._logo_circle.setStyleSheet(
-            "background: transparent; color: #e2e8f0; border-radius: 0px;"
-            " font-size: 12px; font-weight: 900; border: none;"
-        )
-        logo_lay.addWidget(self._logo_circle)
-
-        self._logo_txt = QLabel()
-        self._logo_txt.setTextFormat(Qt.TextFormat.RichText)
-        self._apply_logo_text()
-        self._logo_txt.setStyleSheet("background: transparent;")
-        logo_lay.addWidget(self._logo_txt)
-
-        self._apply_logo_image()
-        lay.addWidget(logo_w)
-
-        lay.addStretch(1)
-
-        self._logo_sep = QWidget()
-        self._logo_sep.setFixedSize(0, 0)
-
-        # ── O'ng tomon: qidiruv + bell + controls тФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФА
-        self._search = QLineEdit()
-        self._search.setPlaceholderText("Search...")
-        self._search.setFixedWidth(190)
-        self._search.setFixedHeight(32)
-        self._search.setStyleSheet(self._search_style())
-        self._search.textChanged.connect(self._on_search_changed)
-        lay.addWidget(self._search)
-        lay.addSpacing(8)
-
-        # Bell
-        self._bell_btn = QPushButton()
-        self._bell_btn.setFixedSize(30, 30)
-        self._bell_btn.setIcon(self._icon("bell.svg"))
-        self._bell_btn.setIconSize(QSize(18, 18))
-        self._bell_btn.setStyleSheet(self._icon_btn_style())
-        self._bell_btn.setToolTip("Reports / violations")
-        self._bell_btn.clicked.connect(self._open_notifications)
-        lay.addWidget(self._bell_btn)
-
-        # Notification badge
-        self._notif_badge = QLabel("0")
-        self._notif_badge.setFixedSize(18, 18)
-        self._notif_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._notif_badge.setStyleSheet(
-            f"background: {C('accent_hover')}; color: white; border-radius: 9px;"
-            " font-size: 10px; font-weight: bold;"
-        )
-        self._notif_badge.setParent(self)
-        self._notif_badge.hide()
-
-        # Moon / tema
-        self._theme_btn = QPushButton()
-        self._theme_btn.setFixedSize(30, 30)
-        self._theme_btn.setIcon(self._icon("moon.svg"))
-        self._theme_btn.setIconSize(QSize(18, 18))
-        self._theme_btn.setToolTip("Light mode")
-        self._theme_btn.setCheckable(True)
-        self._theme_btn.setStyleSheet(self._icon_btn_style())
-        self._theme_btn.clicked.connect(self._toggle_theme)
-        lay.addWidget(self._theme_btn)
-
-        # Expand (fullscreen)
-        self._expand_btn = QPushButton()
-        self._expand_btn.setFixedSize(30, 30)
-        self._expand_btn.setIcon(self._icon("expand.svg"))
-        self._expand_btn.setIconSize(QSize(18, 18))
-        self._expand_btn.setToolTip("Fullscreen")
-        self._expand_btn.setStyleSheet(self._icon_btn_style())
-        self._expand_btn.clicked.connect(self._toggle_fullscreen)
-        lay.addWidget(self._expand_btn)
-
-        lay.addSpacing(2)
-
-        # Kamera soni badge
-        self._cam_badge = QLabel("0/0 kamera")
-        self._cam_badge.setFixedHeight(74)
-        self._cam_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._cam_badge.setStyleSheet(
-            f"color: {C('accent')}; font-size: 11px; font-weight: 600;"
-            f"background: {C('accent_dim')}; padding: 0 12px;"
-            f"border-left: 1px solid {C('border')}; border-right: 1px solid {C('border')};"
-        )
-        lay.addWidget(self._cam_badge)
-        self._cam_badge.hide()
-        lay.addSpacing(8)
-
-        # Pauza
-        self._pause_btn = QPushButton("|| Pauza")
-        self._pause_btn.setFixedHeight(32)
-        self._pause_btn.setEnabled(False)
-        self._pause_btn.setStyleSheet(self._action_btn_style())
-        lay.addWidget(self._pause_btn)
-        self._pause_btn.hide()
-
-        # Restart
-        self._restart_btn = QPushButton("Qayta")
-        self._restart_btn.setFixedHeight(32)
-        self._restart_btn.setStyleSheet(self._action_btn_style())
-        lay.addWidget(self._restart_btn)
-        self._restart_btn.hide()
-
-        lay.addSpacing(8)
-
-        # Screenshot
-        ss_btn = QPushButton("Screenshot")
-        ss_btn.setFixedHeight(32)
-        ss_btn.setStyleSheet(self._action_btn_style())
-        lay.addWidget(ss_btn)
-        self._ss_btn = ss_btn
-        self._ss_btn.hide()
-
-        lay.addSpacing(8)
-
-        # Chiqish
-        self._quit_btn = QPushButton()
-        self._quit_btn.setFixedSize(30, 30)
-        self._quit_btn.setIcon(self._icon("close.svg"))
-        self._quit_btn.setIconSize(QSize(18, 18))
-        self._quit_btn.setStyleSheet(self._quit_btn_style())
-        self._quit_btn.setToolTip("Exit")
-        self._quit_btn.clicked.connect(self._on_quit)
-        lay.addWidget(self._quit_btn)
-
-        # Dashboard boshlang'ich holat
-        self._set_active(self.PAGE_DASHBOARD)
-
-    # тФАтФА Uslublar тФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФА
-
-    @staticmethod
-    def _nav_style() -> str:
-        return f"""
-        QPushButton {{
-            background: transparent;
-            color: {C('text_secondary')};
-            border: none;
-            padding: 0 12px;
-            font-size: 12px;
-            font-weight: 600;
-        }}
-        QPushButton:hover {{
-            color: #ffffff;
-        }}
-        QPushButton:checked {{
-            color: {C('accent')};
-            background: rgba(249,115,22,0.10);
-        }}
-        """
-
-    def _icon(self, filename: str) -> QIcon:
-        return QIcon(str(self._icon_dir / filename))
-
-    def _colored_icon(self, filename: str, color: str, size: int) -> QIcon:
-        src = QPixmap(str(self._icon_dir / filename))
-        if src.isNull():
-            return QIcon()
-        pix = src.scaled(
-            size, size,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        tinted = QPixmap(pix.size())
-        tinted.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(tinted)
-        painter.drawPixmap(0, 0, pix)
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
-        painter.fillRect(tinted.rect(), QColor(color))
-        painter.end()
-        return QIcon(tinted)
-
-    @staticmethod
-    def _icon_btn_style() -> str:
-        return f"""
-        QPushButton {{
-            background: transparent;
-            color: {C('text_secondary')};
-            border: none;
-            border-radius: 6px;
-            font-size: 16px;
-        }}
-        QPushButton:hover {{
-            background: rgba(148,163,184,0.10);
-            color: #ffffff;
-        }}
-        QPushButton:checked {{
-            background: rgba(249,115,22,0.14);
-            color: {C('accent')};
-        }}
-        """
-
-    @staticmethod
-    def _search_style() -> str:
-        return f"""
-            QLineEdit {{
-                background: {C('bg_input')};
-                color: {C('text_primary')};
-                border: 1px solid {C('border')};
-                border-radius: 7px;
-                padding: 0 10px;
-                font-size: 13px;
-            }}
-            QLineEdit:hover {{
-                background: {C('bg_panel')};
-                border-color: {C('border_hover')};
-            }}
-            QLineEdit:focus {{
-                background: {C('bg_panel')};
-                border: 1px solid {C('accent')};
-            }}
-        """
-
-    @staticmethod
-    def _quit_btn_style() -> str:
-        return f"""
-            QPushButton {{
-                background: transparent;
-                color: {C('text_muted')};
-                border: none;
-                border-radius: 16px;
-                font-size: 16px;
-                font-weight: bold;
-            }}
-            QPushButton:hover {{
-                background: {C('danger_dim')};
-                color: {C('danger')};
-            }}
-        """
-
-    @staticmethod
-    def _action_btn_style() -> str:
-        return f"""
-        QPushButton {{
-            background: {C('bg_hover')};
-            color: {C('text_secondary')};
-            border: 1px solid {C('border')};
-            border-radius: 6px;
-            padding: 0 10px;
-            font-size: 12px;
-        }}
-        QPushButton:hover {{
-            background: {C('border')};
-            color: {C('text_primary')};
-        }}
-        QPushButton:disabled {{
-            color: {C('text_muted')};
-            border-color: {C('border_light')};
-        }}
-        """
-
-    # тФАтФА Ichki metodlar тФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФА
-
-    def _nav_click(self, page_id: int):
-        real_page = {
-            0: 0,  # Dashboard
-            1: 1,  # Cameras
-            2: 3,  # Analytics
-            3: 2,  # Reports тЖТ Violations
-            5: 4,  # Users тЖТ stack 4
-            6: 5,  # Settings тЖТ stack 5
-        }.get(page_id, 0)
-        self._set_active(page_id)
-        if page_id == self.PAGE_SETTINGS:
-            self._on_settings()
-        else:
-            self._on_page_change(real_page, page_id)
-
-    def _on_search_changed(self, text: str):
-        if self._on_search:
-            self._on_search(text)
-
-    def _open_notifications(self):
-        self._violation_count_seen()
-        if self._on_notifications:
-            self._on_notifications()
-        else:
-            self._nav_click(self.PAGE_REPORTS)
-
-    def _violation_count_seen(self):
-        self._notif_count = 0
-        self._notif_badge.hide()
-
-    def _toggle_theme(self):
-        self._is_light_mode = not self._is_light_mode
-        self.apply_theme("light" if self._is_light_mode else "dark")
-        if self._on_theme_change:
-            self._on_theme_change("light" if self._is_light_mode else "dark")
-
-    def apply_theme(self, theme: str):
-        app = QApplication.instance()
-        is_light = theme == "light"
-        set_theme(theme)
-        self._is_light_mode = is_light
-        self._theme_btn.setChecked(is_light)
-        if app:
-            app.setStyleSheet(get_main_stylesheet())
-        self.setStyleSheet("background: #0c1a2e;")
-        self._theme_btn.setToolTip("Dark mode" if is_light else "Light mode")
-        self._apply_navbar_style()
-
-    def _refresh_requested(self):
-        if self._on_refresh:
-            self._on_refresh()
-
-    def _apply_logo_text(self):
-        """Logo matni — SafeZone brand text."""
-        primary = C('text_primary')
-        accent = C('accent')
-        self._logo_txt.setText(
-            f'<span style="font-family:Segoe UI Semibold,Segoe UI,sans-serif;'
-            f'color:{primary};font-size:18px;font-weight:800;letter-spacing:.2px">Safe</span>'
-            f'<span style="font-family:Segoe UI Semibold,Segoe UI,sans-serif;'
-            f'color:{accent};font-size:18px;font-weight:900;letter-spacing:.2px">Zone</span>'
-        )
-
-    def _apply_logo_image(self):
-        logo_path = Path(__file__).resolve().parents[3] / "images" / "logs.png"
-        pix = QPixmap(str(logo_path)) if logo_path.exists() else QPixmap()
-        if not pix.isNull():
-            self._logo_circle.setPixmap(pix.scaled(
-                60, 60,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            ))
-            self._logo_circle.setText("")
-        else:
-            self._logo_circle.clear()
-            self._logo_circle.setText("SZ")
-
-    def _apply_navbar_style(self):
-        self._apply_logo_text()
-        self._apply_logo_image()
-        self._logo_circle.setStyleSheet(
-            "background: transparent; color: #e2e8f0; border-radius: 0px;"
-            " font-size: 12px; font-weight: 900; border: none;"
-        )
-        self._logo_sep.setStyleSheet(f"background: {C('border')};")
-        for btn in self._nav_btns.values():
-            btn.setStyleSheet(self._nav_style())
-        self._search.setStyleSheet(self._search_style())
-        for btn in (self._bell_btn, self._theme_btn, self._expand_btn):
-            btn.setStyleSheet(self._icon_btn_style())
-        self._refresh_btn.setIcon(self._colored_icon("refresh.svg", C("text_primary"), 16))
-        self._refresh_btn.setStyleSheet(self._nav_style())
-        self._notif_badge.setStyleSheet(
-            f"background: {C('accent_hover')}; color: white; border-radius: 9px;"
-            " font-size: 10px; font-weight: bold;"
-        )
-        self._cam_badge.setStyleSheet(
-            f"color: {C('accent')}; font-size: 11px; font-weight: 600;"
-            f"background: {C('accent_dim')}; padding: 0 12px;"
-            f"border-left: 1px solid {C('border')}; border-right: 1px solid {C('border')};"
-        )
-        for btn in (self._pause_btn, self._restart_btn, self._ss_btn):
-            btn.setStyleSheet(self._action_btn_style())
-        self._quit_btn.setStyleSheet(self._quit_btn_style())
-
-    def _toggle_fullscreen(self):
-        window = self.window()
-        if not window:
-            return
-        if window.isFullScreen():
-            if self._restore_maximized_after_fullscreen:
-                window.showMaximized()
-            else:
-                window.showNormal()
-            self._expand_btn.setToolTip("Fullscreen")
-            self._expand_btn.setChecked(False)
-        else:
-            self._restore_maximized_after_fullscreen = window.isMaximized()
-            window.showFullScreen()
-            self._expand_btn.setToolTip("Exit fullscreen")
-            self._expand_btn.setChecked(True)
-        QTimer.singleShot(0, self._position_notif_badge)
-
-    def _set_active(self, page_id: int):
-        for pid, btn in self._nav_btns.items():
-            btn.setChecked(pid == page_id)
-
-    def set_active_page(self, page_id: int):
-        self._set_active(page_id)
-
-    def update_cam_badge(self, active: int, total: int):
-        self._cam_badge.setText(f"{active}/{total} kamera")
-
-    def set_pause_enabled(self, enabled: bool):
-        self._pause_btn.setEnabled(enabled)
-
-    def set_notif_count(self, count: int):
-        self._notif_count = max(0, count)
-        if count > 0:
-            self._notif_badge.setText(str(min(count, 99)))
-            self._position_notif_badge()
-            self._notif_badge.show()
-        else:
-            self._notif_badge.hide()
-
-    def _position_notif_badge(self):
-        if not hasattr(self, "_notif_badge") or not hasattr(self, "_bell_btn"):
-            return
-        pos = self._bell_btn.mapTo(self, self._bell_btn.rect().topRight())
-        self._notif_badge.move(pos.x() - 8, pos.y() - 2)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if getattr(self, "_notif_count", 0) > 0:
-            self._position_notif_badge()
-
+from app.ui.widgets.top_bar import TopNavBar  # Figma top bar
 
 # тФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФА
 #  MainWindow
@@ -562,23 +76,60 @@ class MainWindow(QMainWindow):
         self._settings = None
         self._connect_runtime_signals()
 
-        self.setWindowTitle("SafeZone - Live Safety Monitoring")
+        self.setWindowTitle("SafeZone - Jonli xavfsizlik monitoringi")
         self.setMinimumSize(1280, 760)
+        # Windows sarlavha qatori o'rniga navbar ishlatiladi (min/max/close navbar'da)
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinMaxButtonsHint
+        )
+        self._edge_resizer = EdgeResizer(self, margin=6)
 
         self._setup_ui()
         self._setup_statusbar()
         self._setup_shortcuts()
         self._startup_checks = run_startup_checks(self.cfg, self.db)
         failed_checks = [check for check in self._startup_checks if not check.ok]
+        # Kamera xato toastlari: har kamera uzilishida bir marta (sabab o'zgarmasa
+        # qayta urinishlarda takrorlanmaydi), bir vaqtda kelganlari bitta toastga.
+        #  - kamera uzilishida faqat BIR marta (sabab o'zgarsa ham, qayta urinishlarda ham)
+        #  - kamera kamida _CAM_STABLE_S soniya barqaror ishlagandan keyingina
+        #    keyingi uzilish yana xabar qilinadi (ulanib-uzilib turgan kamera bezor qilmaydi)
+        #  - umumiy cheklov: _ERR_TOAST_GAP_S ichida eng ko'pi bitta toast; oraliqda
+        #    kelganlari keyingi toastga qo'shiladi
+        self._cam_err_toasts: set[int] = set()
+        self._cam_ok_since: dict[int, float] = {}
+        self._pending_err_toasts: dict[int, tuple[str, str]] = {}
+        self._last_err_toast_at = float("-inf")
+        self._err_toast_timer = QTimer(self)
+        self._err_toast_timer.setSingleShot(True)
+        self._err_toast_timer.setInterval(2000)
+        self._err_toast_timer.timeout.connect(self._flush_error_toasts)
+        self._applied_search: dict[int, str] = {}
         if getattr(self.db, "recovered_from_corruption", False):
-            self._sb_status.setText(f"DB tiklandi: {Path(str(self.db.db_path)).name}")
+            msg = (f"Ma'lumotlar bazasi buzilgan edi va qayta yaratildi: {Path(str(self.db.db_path)).name}."
+                   " Eski fayl zaxiraga ko'chirildi.")
+            self._sb_status.setText(msg)
+            QTimer.singleShot(1500, lambda: show_toast(self, msg, "warning", 10000))
         elif failed_checks:
-            self._sb_status.setText(f"Startup checks: {len(failed_checks)} warning")
+            details = "; ".join(f"{c.name}: {c.message}" for c in failed_checks[:3])
+            more = f" (+{len(failed_checks) - 3})" if len(failed_checks) > 3 else ""
+            msg = f"Ishga tushirish tekshiruvi: {len(failed_checks)} ta ogohlantirish — {details}{more}"
+            self._sb_status.setText(msg)
+            QTimer.singleShot(1500, lambda: show_toast(self, msg, "warning", 8000))
+        load_warning = getattr(self.cfg, "load_warning", "")
+        if load_warning:
+            # settings.json buzilgan edi — zaxiradan tiklandi yoki standartga qaytdi
+            QTimer.singleShot(2500, lambda: show_toast(self, load_warning, "warning", 12000))
         self.showMaximized()
 
         QTimer.singleShot(600, self._start_all_cameras)
         QTimer.singleShot(1200, self._runtime.start_cleanup)
         QTimer.singleShot(1400, self._runtime.start_notifications)
+        if self.cfg.needs_setup_wizard:
+            QTimer.singleShot(1200, self._open_setup_wizard)
 
     # тФАтФА UI тФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФА
 
@@ -597,19 +148,20 @@ class MainWindow(QMainWindow):
             on_quit        = self.close,
             on_search      = self._on_global_search,
             on_notifications = self._open_notifications_from_nav,
-            on_theme_change = self._on_theme_changed,
-            on_refresh = self._refresh_application,
         )
         self._navbar._pause_btn.clicked.connect(self._toggle_pause_all)
         self._navbar._restart_btn.clicked.connect(self._restart_all_cameras)
         self._navbar._ss_btn.clicked.connect(self._save_screenshot)
+        self._navbar.set_site_name(str(self.cfg.get("site_name", "") or ""))
+        self._navbar.set_initials(str(self.cfg.get("operator_initials", "") or ""))
+        self._navbar.set_ai_enabled(bool(self.cfg.ai_model_enabled))
         v_lay.addWidget(self._navbar)
+        central.setStyleSheet("background: #070e1c;")
 
-        # Aksent rang chizig'i — full width
+        # Ajratgich navbar ichida chiziladi (Figma: y51, 1px #1a2842)
         self._accent_sep = QWidget()
-        self._accent_sep.setFixedHeight(2)
-        self._accent_sep.setStyleSheet(f"background: {C('accent')};")
-        v_lay.addWidget(self._accent_sep)
+        self._accent_sep.setFixedHeight(0)
+        self._accent_sep.hide()
 
         # Sahifalar
         self._stack = QStackedWidget()
@@ -620,10 +172,10 @@ class MainWindow(QMainWindow):
 
         self._stack.addWidget(self._dashboard)   # 0
         self._stack.addWidget(self._cameras)     # 1
-        self._stack.addWidget(self._lazy_placeholder("Reports"))    # 2
-        self._stack.addWidget(self._lazy_placeholder("Analytics"))  # 3
-        self._stack.addWidget(self._lazy_placeholder("Users"))      # 4
-        self._stack.addWidget(self._lazy_placeholder("Settings"))   # 5
+        self._stack.addWidget(self._lazy_placeholder("Hodisalar"))    # 2
+        self._stack.addWidget(self._lazy_placeholder("Analitika"))  # 3
+        self._stack.addWidget(self._lazy_placeholder("Xodimlar"))      # 4
+        self._stack.addWidget(self._lazy_placeholder("Sozlamalar"))   # 5
 
         self._connect_primary_pages()
 
@@ -631,7 +183,6 @@ class MainWindow(QMainWindow):
         self._dashboard.setup_cameras(cameras)
         self._cameras.setup_cameras(cameras)
         self._update_cam_badge()
-        self._navbar.apply_theme(str(self.cfg.get("theme", "dark")).lower())
 
     def _lazy_placeholder(self, title: str) -> QWidget:
         w = QWidget()
@@ -654,64 +205,22 @@ class MainWindow(QMainWindow):
         self._dashboard.go_violations.connect(
             lambda: self._switch_page(self.PAGE_VIOLATIONS)
         )
-        self._dashboard.add_camera_requested.connect(self._open_settings)
+        self._dashboard.add_camera_requested.connect(self._open_add_camera)
         self._dashboard.ai_pause_requested.connect(self._set_ai_paused)
-        self._cameras.add_camera_requested.connect(self._open_settings)
+        if hasattr(self._dashboard, "go_cameras"):
+            self._dashboard.go_cameras.connect(lambda: self._switch_page(self.PAGE_CAMERAS))
+        self._cameras.add_camera_requested.connect(self._open_add_camera)
+        self._dashboard.focus_changed.connect(self._sync_focus_camera)
+        self._cameras.focus_changed.connect(self._sync_focus_camera)
         self._cameras.departments_changed.connect(self._on_departments_changed)
         self._cameras.reconnect_requested.connect(self._restart_camera)
-
-    def _rebuild_stack_pages(self) -> None:
-        current = self._stack.currentIndex()
-        cameras = self.cfg.get_enabled_cameras()
-
-        self._dashboard = DashboardPage(self.db, self.cfg)
-        self._cameras = CamerasPage(self.db, self.cfg)
-        self._connect_primary_pages()
-        self._replace_stack_page(self.PAGE_DASHBOARD, self._dashboard)
-        self._replace_stack_page(self.PAGE_CAMERAS, self._cameras)
-
-        if self._violations is not None:
-            self._violations = ViolationsPage(self.db)
-            self._replace_stack_page(self.PAGE_VIOLATIONS, self._violations)
-        if self._analytics is not None:
-            self._analytics = AnalyticsPage(self.db, self.cfg)
-            self._analytics.go_cameras.connect(lambda: self._switch_page(self.PAGE_CAMERAS))
-            self._replace_stack_page(self.PAGE_ANALYTICS, self._analytics)
-        if self._users is not None:
-            self._users = UsersPage(self.cfg)
-            self._replace_stack_page(self.PAGE_USERS, self._users)
-            self._users_loaded = False
-        if self._settings is not None:
-            self._settings = SettingsPage(self.cfg)
-            self._settings.settings_saved.connect(self._on_settings_saved)
-            self._replace_stack_page(self.PAGE_SETTINGS, self._settings)
-
-        self._dashboard.setup_cameras(cameras)
-        self._cameras.setup_cameras(cameras)
-        self._stack.setCurrentIndex(current)
-
-        if current in {self.PAGE_DASHBOARD, self.PAGE_CAMERAS}:
-            self._apply_cached_camera_state(current)
-        elif current == self.PAGE_VIOLATIONS and self._violations is not None:
-            self._violations._load_violations()
-        elif current == self.PAGE_ANALYTICS and self._analytics is not None:
-            self._analytics.refresh()
-        elif current == self.PAGE_USERS and self._users is not None:
-            self._users.refresh()
-            self._users_loaded = True
-        elif current == self.PAGE_SETTINGS and self._settings is not None:
-            self._settings._load_values()
-
-        self._update_cam_badge()
-        self._refresh_sb_cams()
-        self._apply_frame_emission(current)
-        self.update()
-        self.repaint()
+        if hasattr(self._cameras, "cameras_changed"):
+            self._cameras.cameras_changed.connect(self._on_cameras_changed)
 
     def _ensure_page(self, page: int) -> QWidget:
         if page == self.PAGE_VIOLATIONS:
             if self._violations is None:
-                self._violations = ViolationsPage(self.db)
+                self._violations = ViolationsPage(self.db, cfg=self.cfg)
                 self._replace_stack_page(page, self._violations)
             return self._violations
         if page == self.PAGE_ANALYTICS:
@@ -722,13 +231,13 @@ class MainWindow(QMainWindow):
             return self._analytics
         if page == self.PAGE_USERS:
             if self._users is None:
-                self._users = UsersPage(self.cfg)
+                self._users = UsersPage(self.cfg, db=self.db)
                 self._replace_stack_page(page, self._users)
             return self._users
         if page == self.PAGE_SETTINGS:
             if self._settings is None:
                 self._settings = SettingsPage(self.cfg)
-                self._settings.settings_saved.connect(self._on_settings_saved)
+                self._connect_settings_page()
                 self._replace_stack_page(page, self._settings)
             return self._settings
         return self._stack.widget(page)
@@ -790,22 +299,18 @@ class MainWindow(QMainWindow):
         )
         QShortcut(QKeySequence("Ctrl+Q"), self).activated.connect(self.close)
         QShortcut(QKeySequence("Esc"), self).activated.connect(self._exit_fullscreen)
+        QShortcut(QKeySequence("Ctrl+K"), self).activated.connect(self._navbar.focus_search)
+        QShortcut(QKeySequence("F11"), self).activated.connect(self._navbar._toggle_fullscreen)
         QShortcut(QKeySequence("F5"),     self).activated.connect(
             self._refresh_current
         )
-        QShortcut(QKeySequence("Space"), self).activated.connect(
-            self._toggle_pause_all
-        )
+        QShortcut(QKeySequence("Space"), self).activated.connect(self._on_space)
 
     # тФАтФА Sahifa almashtirish тФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФА
 
     def _switch_page(self, page: int, nav_page: int | None = None):
-        import time as _t
-        _t0 = _t.perf_counter()
         self._ensure_page(page)
-        _t_ensure = _t.perf_counter()
         self._stack.setCurrentIndex(page)
-        _t_stack = _t.perf_counter()
         if nav_page is None:
             nav_page = {
                 self.PAGE_DASHBOARD:  0,
@@ -817,7 +322,9 @@ class MainWindow(QMainWindow):
             }.get(page)
         if nav_page is not None:
             self._navbar.set_active_page(nav_page)
-        _t_nav = _t.perf_counter()
+        if page == self.PAGE_VIOLATIONS and self._violation_count:
+            self._violation_count = 0
+            self._navbar.set_notif_count(0)
         if page == self.PAGE_ANALYTICS:
             self._analytics.refresh()
         elif page == self.PAGE_VIOLATIONS and self._violations_dirty:
@@ -826,33 +333,69 @@ class MainWindow(QMainWindow):
         elif page == self.PAGE_USERS and not self._users_loaded:
             self._users.refresh()
             self._users_loaded = True
-        _t_load = _t.perf_counter()
         if page in {self.PAGE_DASHBOARD, self.PAGE_CAMERAS}:
             self._apply_cached_camera_state(page)
-        _t_cache = _t.perf_counter()
+        self._sync_search_box(page)
         self._apply_frame_emission(page)
-        _t_emit = _t.perf_counter()
-        print(
-            f"[SWITCH p={page}] ensure={(_t_ensure-_t0)*1000:.1f} "
-            f"stack={(_t_stack-_t_ensure)*1000:.1f} nav={(_t_nav-_t_stack)*1000:.1f} "
-            f"load={(_t_load-_t_nav)*1000:.1f} cache={(_t_cache-_t_load)*1000:.1f} "
-            f"emit={(_t_emit-_t_cache)*1000:.1f} | JAMI={(_t_emit-_t0)*1000:.1f} ms",
-            flush=True,
-        )
 
     def _apply_frame_emission(self, page: int):
         """Faqat Dashboard yoki Cameras sahifasida frame'larni UI ga uzatamiz.
         Boshqa sahifalarda QImage konversiyasi va signal trafigi to'xtatiladi."""
         emit = page in {self.PAGE_DASHBOARD, self.PAGE_CAMERAS}
         self._runtime.set_frame_emission(emit)
+        self._sync_focus_camera()
+
+    def _sync_focus_camera(self, *_):
+        """Faqat hozir ko'rinib turgan katta oynadagi kamera to'liq sifatda uzatiladi."""
+        page = self._stack.currentIndex()
+        src = {self.PAGE_DASHBOARD: self._dashboard, self.PAGE_CAMERAS: self._cameras}.get(page)
+        self._runtime.set_focus_camera(getattr(src, "_selected", None) if src is not None else None)
+
+    # Qidiruv qaysi sahifalarda ishlaydi (Analitika/Sozlamalarda qidiruv yo'q)
+    _SEARCH_PAGES = (PAGE_DASHBOARD, PAGE_CAMERAS, PAGE_VIOLATIONS, PAGE_USERS)
+
+    def _search_target(self, page: int):
+        if page == self.PAGE_DASHBOARD:
+            return self._dashboard
+        if page == self.PAGE_CAMERAS:
+            return self._cameras
+        if page == self.PAGE_VIOLATIONS:
+            return self._violations
+        if page == self.PAGE_USERS:
+            return self._users
+        return None
 
     def _on_global_search(self, text: str):
-        if self._stack.currentIndex() == self.PAGE_USERS and self._users is not None:
-            self._users.set_search_text(text)
-        elif self._stack.currentIndex() == self.PAGE_CAMERAS:
-            self._cameras.set_search_text(text)
-        else:
-            self._dashboard.set_search_text(text)
+        page = self._stack.currentIndex()
+        target = self._search_target(page)
+        if target is not None and hasattr(target, "set_search_text"):
+            target.set_search_text(text)
+            self._applied_search[page] = text
+
+    def _sync_search_box(self, page: int):
+        """Sahifa almashganda: joriy qidiruv matni yangi sahifaga qo'llanadi;
+        qidiruvi yo'q sahifada maydon tozalanib o'chiriladi."""
+        edit = self._navbar._search
+        if page in self._SEARCH_PAGES:
+            edit.setEnabled(True)
+            edit.setPlaceholderText("Qidirish")
+            # Sahifaning o'z qidiruv maydonidagi matnni bo'sh global matn bilan o'chirmaymiz
+            if edit.text() or self._applied_search.get(page):
+                self._on_global_search(edit.text())
+            return
+        if edit.text():
+            edit.blockSignals(True)
+            edit.clear()
+            edit.blockSignals(False)
+            self._navbar._search_box._place()
+            # Boshqa sahifalarda qolgan filtr ham bekor qilinsin
+            for p in self._SEARCH_PAGES:
+                t = self._search_target(p)
+                if t is not None and hasattr(t, "set_search_text") and self._applied_search.get(p):
+                    t.set_search_text("")
+                    self._applied_search[p] = ""
+        edit.setPlaceholderText("Bu sahifada qidiruv yo'q")
+        edit.setEnabled(False)
 
     # тФАтФА Ko'p kamera worker boshqaruvi тФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФА
 
@@ -861,18 +404,34 @@ class MainWindow(QMainWindow):
         r = self._runtime
         r.frame_ready.connect(self._on_frame)
         r.violation_detected.connect(self._on_violation)
+        r.evidence_updated.connect(self._on_evidence)
         r.face_recognized.connect(self._on_face_recognized)
         r.stats_updated.connect(self._on_stats)
         r.status_changed.connect(self._on_status)
         r.error_occurred.connect(self._on_error)
         r.model_loaded.connect(self._on_model_loaded)
         r.runtime_status.connect(self._set_sb_status)
-        r.cleanup_status.connect(self._set_sb_status)
+        r.cleanup_status.connect(self._on_cleanup_status)
         r.all_started.connect(self._on_all_started)
         r.pause_changed.connect(self._on_pause_changed)
+        r.system_warning.connect(lambda text: show_toast(self, text, "warning", 15000))
+        r.relaunch_needed.connect(self._relaunch)
+
+    def _relaunch(self, _reason: str):
+        """AI o'zi tiklanmadi: jarayonni yopamiz, kuzatuvchi uni qaytadan ochadi."""
+        if not supervisor.is_child():
+            self._runtime.restart_all()
+            return
+        self._runtime.stop_all_blocking()
+        QApplication.exit(supervisor.EXIT_RESTART)
 
     def _set_sb_status(self, text: str):
         self._sb_status.setText(text)
+
+    def _on_cleanup_status(self, text: str):
+        self._sb_status.setText(text)
+        if "xato" in text.lower():
+            show_toast(self, text, "error")
 
     def _start_all_cameras(self):
         self._runtime.start_all()
@@ -883,6 +442,7 @@ class MainWindow(QMainWindow):
 
     def _on_pause_changed(self, paused: bool):
         self._navbar._pause_btn.setText("Davom" if paused else "|| Pauza")
+        self._navbar.set_ai_active(not paused)
 
     def _rebuild_camera_pages(self):
         """Restart paytida — to'xtagandan keyin, start dan oldin sahifalarni qayta quradi."""
@@ -899,12 +459,30 @@ class MainWindow(QMainWindow):
         self._cameras.on_status(cam_id, "Kameraga ulanmoqda...")
         self._runtime.restart_camera(cam_id)
 
+    def _on_space(self):
+        """Space — faqat kamera sahifalarida pauza. Fokus tugma/checkbox/maydonda
+        bo'lsa, oyna shortcut'i bosishni "yutib" yubormasligi uchun klavishni
+        o'sha widget'ga qaytaramiz."""
+        fw = QApplication.focusWidget()
+        if fw is not None and isinstance(fw, (
+            QAbstractButton, QComboBox, QAbstractSpinBox, QAbstractItemView,
+            QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSlider,
+        )):
+            for typ in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+                QApplication.sendEvent(fw, QKeyEvent(typ, Qt.Key.Key_Space,
+                                                     Qt.KeyboardModifier.NoModifier, " "))
+            return
+        if self._stack.currentIndex() in (self.PAGE_DASHBOARD, self.PAGE_CAMERAS):
+            self._toggle_pause_all()
+
     def _toggle_pause_all(self):
         paused = self._runtime.toggle_pause_all()
         if paused is None:
             return
         # Tugma matni pause_changed signali orqali yangilanadi.
-        self._sb_status.setText("Pauza" if paused else "Davom etmoqda")
+        msg = "Kameralar pauzada" if paused else "Kameralar davom etmoqda"
+        self._sb_status.setText(msg)
+        show_toast(self, msg, "info")
 
     # тФАтФА Worker signallari тФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФА
 
@@ -912,7 +490,9 @@ class MainWindow(QMainWindow):
         if not self._runtime.has_workers():
             return
         self._runtime.set_paused(paused)
-        self._sb_status.setText("AI pauza" if paused else "AI davom etmoqda")
+        msg = "AI pauza" if paused else "AI davom etmoqda"
+        self._sb_status.setText(msg)
+        show_toast(self, msg, "info")
 
     def _on_frame(self, cam_id: int, frame):
         page = self._stack.currentIndex()
@@ -944,13 +524,20 @@ class MainWindow(QMainWindow):
         else:
             self._violations_dirty = True
 
-        self._violation_count += 1
-        self._navbar.set_notif_count(self._violation_count)
+        if page != self.PAGE_VIOLATIONS:     # Hodisalar ochiq — foydalanuvchi hodisani ko'rib turibdi
+            self._violation_count += 1
+            self._navbar.set_notif_count(self._violation_count)
 
         # today_count worker payload dan keladi тАФ main thread da DB so'rov yo'q
         today = data.get("today_count")
         if today is not None:
             self._sb_today.setText(f"Bugun: {today} buzilish")
+
+    def _on_evidence(self, data: dict):
+        """Hodisadagi odam yaqinlashdi — ochiq sahifalarda rasmi yangilanadi."""
+        self._dashboard.on_evidence(data)
+        if self._violations is not None:
+            self._violations.on_evidence(data)
 
     def _on_face_recognized(self, cam_id: int, data: dict):
         crop_frame = data.get("crop_frame")
@@ -965,10 +552,22 @@ class MainWindow(QMainWindow):
             data["crop_frame"] = None
         cam = self.cfg.get_camera_by_id(cam_id)
         data["camera_name"] = cam.get("name", f"Cam{cam_id}") if cam else f"Cam{cam_id}"
+        self._dashboard.count_face_attempt(bool(data.get("matched")))
+        if self._users is not None and hasattr(self._users, "on_face_recognized"):
+            self._users.on_face_recognized(data)
         if self._stack.currentIndex() == self.PAGE_DASHBOARD:
             self._dashboard.on_face_recognized(data)
 
     def _on_stats(self, cam_id: int, stats: dict):
+        if stats.get("connected"):
+            self._pending_err_toasts.pop(cam_id, None)
+            now = time.monotonic()
+            since = self._cam_ok_since.setdefault(cam_id, now)
+            if now - since >= self._CAM_STABLE_S:
+                # Barqaror ishlayapti — keyingi uzilishda yana bir marta xabar beramiz
+                self._cam_err_toasts.discard(cam_id)
+        else:
+            self._cam_ok_since.pop(cam_id, None)
         # Cache (latest_stats / persons_per_cam) controllerda yangilanadi;
         # bu yerda faqat ko'rinib turgan sahifani yangilaymiz.
         page = self._stack.currentIndex()
@@ -980,6 +579,10 @@ class MainWindow(QMainWindow):
                 self._dashboard.set_total_persons(total)
         elif page == self.PAGE_CAMERAS:
             self._cameras.on_stats(cam_id, stats)
+        # Navbar "AI faol · N fps" — jonli kameralarning o'rtacha FPS'i
+        live = [float(s.get("fps", 0) or 0) for s in self._runtime.latest_stats.values()
+                if s.get("connected")]
+        self._navbar.set_ai_fps(sum(live) / len(live) if live else None)
 
     def _on_status(self, cam_id: int, text: str):
         cam  = self.cfg.get_camera_by_id(cam_id)
@@ -995,11 +598,49 @@ class MainWindow(QMainWindow):
         cam  = self.cfg.get_camera_by_id(cam_id)
         name = cam.get("name", f"Cam{cam_id}") if cam else f"Cam{cam_id}"
         self._sb_status.setText(f"[{name}] XATOLIK: {msg[:50]}")
+        # Toast: shu uzilish uchun hali xabar berilmagan bo'lsa (qayta urinishlar,
+        # "Qayta urinish N s dan keyin" va sabab o'zgarishi takror toast chiqarmaydi)
+        self._cam_ok_since.pop(cam_id, None)
+        reason = msg.splitlines()[0].strip() if msg else ""
+        if reason and cam_id not in self._cam_err_toasts:
+            self._cam_err_toasts.add(cam_id)
+            self._pending_err_toasts[cam_id] = (name, reason)
+            self._schedule_error_toast()
         page = self._stack.currentIndex()
         if page == self.PAGE_DASHBOARD:
             self._dashboard.on_error(cam_id, msg)
         elif page == self.PAGE_CAMERAS:
             self._cameras.on_error(cam_id, msg)
+
+    _CAM_STABLE_S = 60.0      # shuncha ishlagach kamera "tiklangan" hisoblanadi
+    _ERR_TOAST_GAP_S = 120.0  # kamera xato toastlari orasidagi eng kam vaqt
+
+    def _schedule_error_toast(self):
+        if self._err_toast_timer.isActive():
+            return
+        wait_s = max(2.0, self._last_err_toast_at + self._ERR_TOAST_GAP_S - time.monotonic())
+        self._err_toast_timer.start(int(wait_s * 1000))
+
+    def _flush_error_toasts(self):
+        pending = self._pending_err_toasts
+        self._pending_err_toasts = {}
+        if not pending:
+            return
+        self._last_err_toast_at = time.monotonic()
+        if len(pending) == 1:
+            name, reason = next(iter(pending.values()))
+            show_toast(self, f"[{name}] {reason[:160]}", "error")
+            return
+        by_reason: dict[str, list[str]] = {}
+        for name, reason in pending.values():
+            by_reason.setdefault(reason, []).append(name)
+        lines = [f"{len(pending)} ta kameraga ulanib bo'lmadi:"]
+        for reason, names in list(by_reason.items())[:3]:
+            shown = ", ".join(names[:4]) + (f" va yana {len(names) - 4} ta" if len(names) > 4 else "")
+            lines.append(f"• {shown} — {reason[:110]}")
+        if len(by_reason) > 3:
+            lines.append(f"• yana {len(by_reason) - 3} xil xato — Kameralar sahifasida")
+        show_toast(self, "\n".join(lines), "error", 8000)
 
     def _on_model_loaded(self, cam_id: int):
         page = self._stack.currentIndex()
@@ -1047,52 +688,63 @@ class MainWindow(QMainWindow):
 
     def _open_settings(self):
         self._ensure_page(self.PAGE_SETTINGS)
-        self._settings._load_values()
+        if not self._settings._dirty:      # saqlanmagan tahrirlar ustidan yozmaymiz
+            self._settings._load_values()
         self._switch_page(self.PAGE_SETTINGS)
+
+    def _open_add_camera(self):
+        """Dashboard / Cameras "+ Add" — sozlamalar ochilib, darhol qo'shish oynasi."""
+        self._open_settings()
+        self._navbar.set_active_page(TopNavBar.PAGE_SETTINGS)
+        self._settings.open_add_camera()
+
+    def _open_setup_wizard(self):
+        from app.ui.widgets.setup_wizard import SetupWizard
+
+        if SetupWizard(self.cfg, self).exec() == SetupWizard.DialogCode.Accepted:
+            show_toast(self, "Sozlamalar saqlandi — kamera ulanmoqda...", "success")
+            if self._settings is not None:
+                self._settings._load_values()
+            self._on_cameras_changed()
+
+    def _connect_settings_page(self):
+        self._settings.wizard_requested.connect(self._open_setup_wizard)
+        self._settings.settings_saved.connect(self._on_settings_saved)
+        self._settings.cameras_changed.connect(self._on_cameras_changed)
+        self._settings.departments_changed.connect(self._on_departments_changed)
+        self._settings.branding_changed.connect(self._on_branding_changed)
+
+    def _on_branding_changed(self, site: str, initials: str):
+        self._navbar.set_site_name(site or "")
+        self._navbar.set_initials(initials or "")
+
+    def _on_cameras_changed(self):
+        """Kamera qo'shildi/o'zgardi/o'chirildi — workerlar va sahifalar yangilanadi."""
+        self._refresh_sb_cams()
+        self._restart_all_cameras()
 
     def _open_notifications_from_nav(self):
         self._violation_count = 0
         self._switch_page(self.PAGE_VIOLATIONS, 3)
-
-    def _on_theme_changed(self, theme: str):
-        self.cfg.set("theme", theme)
-        self.cfg.save()
-        self._apply_theme_refresh(theme)
-
-    def _apply_theme_refresh(self, theme: str):
-        app = QApplication.instance()
-        if app:
-            app.setStyleSheet(get_main_stylesheet())
-        self._navbar.apply_theme(theme)
-        if hasattr(self, "_accent_sep"):
-            self._accent_sep.setStyleSheet(f"background: {C('accent')};")
-        self._apply_statusbar_style()
-        self._rebuild_stack_pages()
-        self._sb_status.setText("Theme yangilandi")
-
-    def _refresh_application(self):
-        app = QApplication.instance()
-        if app:
-            app.setStyleSheet(get_main_stylesheet())
-        self._navbar.apply_theme(str(self.cfg.get("theme", "dark")).lower())
-        if hasattr(self, "_accent_sep"):
-            self._accent_sep.setStyleSheet(f"background: {C('accent')};")
-        self._apply_statusbar_style()
-        self._rebuild_stack_pages()
-        self._sb_status.setText("Dastur to'liq yangilandi")
 
     def _exit_fullscreen(self):
         if self.isFullScreen():
             self._navbar._toggle_fullscreen()
 
     def _on_settings_saved(self):
+        self._navbar.set_ai_enabled(bool(self.cfg.ai_model_enabled))
         self._refresh_sb_cams()
         self._users_loaded = False
         self._restart_all_cameras()
 
     def _on_departments_changed(self):
         if self._settings is not None:
-            self._settings._load_values()
+            # Faqat kamera/bo'lim ro'yxati — boshqa maydonlardagi saqlanmagan
+            # tahrirlar (masalan, Telegram token) o'chib ketmasin.
+            self._settings._refresh_cameras()
+        for page in (self._violations, self._analytics):
+            if page is not None:
+                page.reload_departments()
         self._users_loaded = False
         self._sb_status.setText("Bo'limlar yangilandi")
 
@@ -1104,12 +756,21 @@ class MainWindow(QMainWindow):
 
         first_panel = next(iter(self._dashboard._panels.values()), None)
         if first_panel:
-            pm = first_panel._video.pixmap()
-            if pm and not pm.isNull():
-                pm.save(path, "JPEG", 95)
-                self._sb_status.setText(f"Screenshot saqlandi: {path}")
+            video = first_panel._video
+            src = video.image() if hasattr(video, "image") else None
+            if src is None or src.isNull():
+                src = video.pixmap() if hasattr(video, "pixmap") else None
+            if src is not None and not src.isNull():
+                full = str(Path(path).resolve())
+                if src.save(full, "JPEG", 95):
+                    self._sb_status.setText(f"Skrinshot saqlandi: {full}")
+                    show_toast(self, f"Skrinshot saqlandi: {full}", "success", 5000)
+                else:
+                    self._sb_status.setText("Skrinshot saqlanmadi")
+                    show_toast(self, f"Skrinshot saqlanmadi: {full}", "error")
                 return
-        self._sb_status.setText("Screenshot: video frame topilmadi")
+        self._sb_status.setText("Skrinshot: video kadr topilmadi")
+        show_toast(self, "Skrinshot: video kadr topilmadi", "warning")
 
     def _refresh_current(self):
         page = self._stack.currentIndex()
@@ -1132,13 +793,47 @@ class MainWindow(QMainWindow):
             self._users.refresh()
         elif page == self.PAGE_SETTINGS:
             self._ensure_page(self.PAGE_SETTINGS)
-            self._settings._load_values()
+            if not self._settings._dirty:
+                self._settings._load_values()
 
     # тФАтФА Yopish тФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФАтФА
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._enable_native_min_max()
+
+    def _enable_native_min_max(self):
+        """
+        Ramkasiz oynada ham taskbar'dan bosib yig'ish/ochish va Win+↑/↓
+        ishlashi uchun WS_MINIMIZEBOX / WS_MAXIMIZEBOX / WS_SYSMENU yoqiladi.
+        """
+        if sys.platform != "win32" or getattr(self, "_native_styles_set", False):
+            return
+        try:
+            import ctypes
+            hwnd = int(self.winId())
+            GWL_STYLE = -16
+            WS_SYSMENU, WS_MINIMIZEBOX, WS_MAXIMIZEBOX = 0x00080000, 0x00020000, 0x00010000
+            user32 = ctypes.windll.user32
+            style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+            user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+            self._native_styles_set = True
+        except Exception:
+            pass
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "_navbar"):
+            self._navbar.update_window_state(self.isMaximized() or self.isFullScreen())
+
     def closeEvent(self, event):
+        if QApplication.instance().isSavingSession():
+            # Windows o'chyapti/qayta yonyapti — savol berib to'sib qo'ymaymiz
+            self._runtime.stop_all_blocking(3000)
+            event.accept()
+            return
         cam_count = self._runtime.worker_count
-        reply = QMessageBox.question(
+        reply = AppMessageBox.question(
             self, "Dasturdan chiqish",
             f"SafeZone tizimini to'xtatib chiqmoqchimisiz?\n"
             f"({cam_count} ta kamera worker to'xtatiladi)",
